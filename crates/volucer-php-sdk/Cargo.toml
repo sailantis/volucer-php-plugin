@@ -1,0 +1,19 @@
+[package]
+name = "volucer-php-sdk"
+description = "Locate, identify and validate a PHP embed SDK before linking it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+# Reading an engine DLL's version resource, so headers and engine from different releases cannot be
+# paired silently. Windows-only: a Unix SDK ships no engine DLL, and its headers carry the version.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }

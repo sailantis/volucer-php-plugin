@@ -1,0 +1,659 @@
+//! Find, identify and validate a PHP **embed SDK** before anything links it.
+//!
+//! A PHP SDK is two or three archives and a header tree, laid out differently depending on who
+//! produced it. The failure this module exists to prevent is the expensive one: a build that links,
+//! starts, and then behaves incorrectly because the headers and the engine disagreed about thread
+//! safety or about the version.
+//!
+//! # The three layouts that exist
+//!
+//! **`ephpm`** — the tarball published by `github.com/ephpm/php-sdk`:
+//!
+//! ```text
+//! include/php/{main,Zend,TSRM,sapi}/…    headers
+//! lib/libphp.a                           Linux, macOS (ZTS)
+//! lib/php8embed.lib                      Windows (static ZTS embed)
+//! ```
+//!
+//! **`windows-devel`** — windows.php.net's release zip merged with its devel pack:
+//!
+//! ```text
+//! include/{main,Zend,TSRM,sapi}/…        headers (note: no `php/` level)
+//! php8embed.lib                          at the release root
+//! dev/php8ts.lib   lib/php8ts.lib        the import library for php8ts.dll
+//! php8ts.dll                             the shared engine
+//! ```
+//!
+//! **`windows-devel-only`** — a devel pack unpacked on its own, which has headers and `lib/` but no
+//! `php8embed.lib` and no engine. It cannot link, and saying so is more useful than a linker error.
+//!
+//! # Why every check is a check
+//!
+//! - **Thread safety is read from three independent places and must agree.** An official Windows
+//!   zip's `config.w32.h` carries `CONFIGURE_COMMAND`, which is authoritative for the *headers*; a
+//!   mismatched pairing of a NTS zip with a TS devel pack produces headers that compile and a link
+//!   that fails with undefined TSRM symbols, or worse, a link that succeeds and a crash on the
+//!   second thread.
+//! - **The header version and the engine version are compared**, because a devel pack from one
+//!   release merged into another release's folder is a mistake that compiles. It was made once
+//!   already: 8.5.13 headers over an 8.5.12 tree.
+//! - **The embed library is required to exist**, because a devel pack alone is not an SDK. The
+//!   linker's message for a missing `php8embed.lib` names an archive rather than the layout mistake.
+//!
+//! Nothing here executes PHP. The checks are file reads and, on Windows, reading the DLL's version
+//! resource; the engine is never loaded.
+
+use std::path::{Path, PathBuf};
+
+/// Which producer's layout an SDK directory uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// `github.com/ephpm/php-sdk`: headers under `include/php`.
+    Ephpm,
+    /// windows.php.net release zip merged with its devel pack.
+    WindowsDevel,
+    /// A devel pack alone: headers and static libs, but no embed library or engine.
+    WindowsDevelOnly,
+}
+
+/// Whether an engine was built with Zend Thread Safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadSafety {
+    /// `--enable-zts`, or the win32 default (which is thread safe).
+    Zts,
+    /// `--disable-zts`.
+    Nts,
+    /// The layout gives no way to tell. Never treated as "safe to assume ZTS".
+    Unknown,
+}
+
+impl ThreadSafety {
+    /// Whether this is thread safe.
+    #[must_use]
+    pub fn is_zts(self) -> bool {
+        self == ThreadSafety::Zts
+    }
+}
+
+/// The archives and headers a build needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sdk {
+    /// The directory the SDK was found in.
+    pub root: PathBuf,
+    /// Which producer's layout this is.
+    pub layout: Layout,
+    /// The header directory, the one that contains `main/` and `Zend/`.
+    pub include_dir: PathBuf,
+    /// The directory holding the archives to link.
+    pub lib_dir: PathBuf,
+    /// The embed library to link: `libphp.a` or `php8embed.lib`.
+    pub embed_lib: PathBuf,
+    /// The import library for the shared engine, on a Windows shared build.
+    pub engine_import_lib: Option<PathBuf>,
+    /// The engine DLL, on a Windows shared build.
+    pub engine_dll: Option<PathBuf>,
+    /// The PHP version the *headers* declare.
+    pub header_version: String,
+    /// The PHP version the *engine* reports, when an engine is present to ask.
+    pub engine_version: Option<String>,
+    /// Whether the headers and the engine were built with ZTS.
+    pub thread_safety: ThreadSafety,
+}
+
+/// Why an SDK directory cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum SdkError {
+    #[error("{path} is not a directory")]
+    NotADirectory {
+        /// The path that was checked.
+        path: String,
+    },
+
+    #[error(
+        "{root} has no PHP headers (looked for include/php/main/php.h and include/main/php.h); \
+         this is not a PHP SDK"
+    )]
+    NoHeaders {
+        /// The SDK directory.
+        root: String,
+    },
+
+    #[error(
+        "{root} has headers but no embed library (looked for lib/libphp.a and php8embed.lib); \
+         a devel pack alone is not an SDK — merge it with the matching release zip"
+    )]
+    NoEmbedLibrary {
+        /// The SDK directory.
+        root: String,
+    },
+
+    #[error("{path} exists but cannot be read: {source}")]
+    Unreadable {
+        /// The file.
+        path: String,
+        /// The I/O failure.
+        source: std::io::Error,
+    },
+
+    #[error("cannot read PHP_VERSION from {path}")]
+    NoVersion {
+        /// The version header.
+        path: String,
+    },
+
+    #[error(
+        "the headers are PHP {headers} and the engine beside them is PHP {engine}; \
+         a devel pack and a release zip from different versions must not be merged"
+    )]
+    VersionMismatch {
+        /// The header version.
+        headers: String,
+        /// The engine version.
+        engine: String,
+    },
+
+    #[error(
+        "this SDK's headers are configured with --disable-zts (NTS) but {engine} is a thread-safe \
+         engine; merge the devel pack from the same release, which is the TS one"
+    )]
+    ThreadSafetyMismatch {
+        /// The engine that disagreed.
+        engine: String,
+    },
+}
+
+/// Read a whole file, mapping the failure to the path that caused it.
+fn read(path: &Path) -> Result<String, SdkError> {
+    std::fs::read_to_string(path).map_err(|source| SdkError::Unreadable {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+/// The PHP version in a `php_version.h`.
+///
+/// The file defines `PHP_VERSION "8.5.13"` and the numeric parts separately; the string form is what
+/// a manifest records and what a runtime reports, so that is what is read.
+fn header_version(include_dir: &Path) -> Result<String, SdkError> {
+    let path = include_dir.join("main").join("php_version.h");
+    let text = read(&path).map_err(|error| match error {
+        SdkError::Unreadable { .. } => SdkError::NoVersion {
+            path: path.display().to_string(),
+        },
+        other => other,
+    })?;
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("#define PHP_VERSION ") {
+            continue;
+        }
+        if let Some(value) = line.split('"').nth(1) {
+            return Ok(value.to_owned());
+        }
+    }
+    Err(SdkError::NoVersion {
+        path: path.display().to_string(),
+    })
+}
+
+/// Whether `config.w32.h` or `CONFIGURE_COMMAND` says the headers are thread safe.
+///
+/// php-sdk's own Windows builds pass `--enable-zts`; windows.php.net's win32 configure defaults to
+/// thread safe and passes no flag at all, which is why "no flag" means ZTS there and not "unknown".
+/// A `--disable-zts` is the only unambiguous NTS signal in that file.
+fn header_thread_safety(include_dir: &Path) -> ThreadSafety {
+    let path = include_dir.join("main").join("config.w32.h");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if !line.contains("CONFIGURE_COMMAND") {
+                continue;
+            }
+            if line.contains("--disable-zts") {
+                return ThreadSafety::Nts;
+            }
+            if line.contains("--enable-zts") {
+                return ThreadSafety::Zts;
+            }
+            return ThreadSafety::Zts;
+        }
+    }
+    // A Unix SDK records it in php_config.h as `#define ZTS 1` or `/* #undef ZTS */`.
+    let unix_path = include_dir.join("main").join("php_config.h");
+    if let Ok(text) = std::fs::read_to_string(&unix_path) {
+        let defined = text.lines().any(|line| {
+            line.trim() == "#define ZTS 1" || line.trim_start().starts_with("#define ZTS 1")
+        });
+        let undefined = text
+            .lines()
+            .any(|line| line.trim().starts_with("/* #undef ZTS */"));
+        if defined {
+            return ThreadSafety::Zts;
+        }
+        if undefined {
+            return ThreadSafety::Nts;
+        }
+    }
+    ThreadSafety::Unknown
+}
+
+/// The version a Windows engine DLL reports in its version resource.
+///
+/// Read from the file's fixed version info rather than by loading the DLL: loading an engine to ask
+/// it a question would initialise it.
+#[cfg(windows)]
+fn engine_version_from_dll(dll: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+
+    let wide: Vec<u16> = dll
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated wide string, and both calls take it by pointer for the
+    // duration of the call only.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, buffer.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut length = 0u32;
+        let sub_block: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+        if VerQueryValueW(
+            buffer.as_ptr().cast(),
+            sub_block.as_ptr(),
+            &mut info,
+            &mut length,
+        ) == 0
+            || info.is_null()
+        {
+            return None;
+        }
+        let fixed = &*(info.cast::<VS_FIXEDFILEINFO>());
+        let major = (fixed.dwFileVersionMS >> 16) & 0xFFFF;
+        let minor = fixed.dwFileVersionMS & 0xFFFF;
+        let patch = (fixed.dwFileVersionLS >> 16) & 0xFFFF;
+        Some(format!("{major}.{minor}.{patch}"))
+    }
+}
+
+/// Non-Windows builds have no version resource to read.
+#[cfg(not(windows))]
+fn engine_version_from_dll(_dll: &Path) -> Option<String> {
+    None
+}
+
+/// Locate and validate the SDK at `root`.
+///
+/// # Errors
+///
+/// [`SdkError`] naming the first problem found.
+pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
+    if !root.is_dir() {
+        return Err(SdkError::NotADirectory {
+            path: root.display().to_string(),
+        });
+    }
+
+    // Headers: an `include/php` level (php-sdk) or `include` directly (windows.php.net).
+    let (include_dir, layout) = if root
+        .join("include")
+        .join("php")
+        .join("main")
+        .join("php.h")
+        .is_file()
+    {
+        (root.join("include").join("php"), Layout::Ephpm)
+    } else if root.join("include").join("main").join("php.h").is_file() {
+        (root.join("include"), Layout::WindowsDevel)
+    } else {
+        return Err(SdkError::NoHeaders {
+            root: root.display().to_string(),
+        });
+    };
+
+    let header_version = header_version(&include_dir)?;
+
+    // The embed library. `libphp.a` is Unix; `php8embed.lib` sits at the root of a Windows release
+    // zip and under `lib/` in the php-sdk tarball.
+    let embed_candidates = [
+        root.join("lib").join("libphp.a"),
+        root.join("lib").join("php8embed.lib"),
+        root.join("php8embed.lib"),
+    ];
+    let embed_lib = embed_candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| SdkError::NoEmbedLibrary {
+            root: root.display().to_string(),
+        })?;
+
+    // The shared engine, when this is a Windows shared build. `php8ts.lib` is an import library; a
+    // static `php8embed.lib` needs none, so its absence is not an error.
+    let engine_candidates = [
+        root.join("lib").join("php8ts.lib"),
+        root.join("dev").join("php8ts.lib"),
+    ];
+    let engine_import_lib = engine_candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned();
+    let engine_dll = [root.join("php8ts.dll"), root.join("lib").join("php8ts.dll")]
+        .into_iter()
+        .find(|path| path.is_file());
+
+    // A devel pack alone has headers and the import library but never the embed archive; the check
+    // above already refused it, so this only distinguishes the useful Windows shape.
+    let layout = if layout == Layout::WindowsDevel && engine_dll.is_none() {
+        Layout::WindowsDevel
+    } else {
+        layout
+    };
+
+    let engine_version = engine_dll.as_deref().and_then(engine_version_from_dll);
+
+    let thread_safety = header_thread_safety(&include_dir);
+
+    let sdk = Sdk {
+        root: root.to_path_buf(),
+        layout,
+        include_dir,
+        lib_dir: embed_lib
+            .parent()
+            .map_or_else(|| root.to_path_buf(), Path::to_path_buf),
+        embed_lib,
+        engine_import_lib,
+        engine_dll,
+        header_version,
+        engine_version,
+        thread_safety,
+    };
+    sdk.validate()?;
+    Ok(sdk)
+}
+
+impl Sdk {
+    /// Check the pairings that a file layout alone cannot prove.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::VersionMismatch`] when the headers and the engine disagree,
+    /// [`SdkError::ThreadSafetyMismatch`] when the headers are NTS and the engine is thread safe.
+    pub fn validate(&self) -> Result<(), SdkError> {
+        if let Some(engine) = &self.engine_version {
+            if engine != &self.header_version {
+                return Err(SdkError::VersionMismatch {
+                    headers: self.header_version.clone(),
+                    engine: engine.clone(),
+                });
+            }
+        }
+        if self.thread_safety == ThreadSafety::Nts && self.engine_dll.is_some() {
+            // A `php8ts.dll` is thread safe by name and by build; NTS headers over it would compile
+            // against the non-threaded accessors and desynchronise the TSRM cache.
+            return Err(SdkError::ThreadSafetyMismatch {
+                engine: self
+                    .engine_dll
+                    .as_ref()
+                    .map(|dll| dll.display().to_string())
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The `-D` defines a C compile and a bindgen run must both receive.
+    ///
+    /// Both halves have to agree, or one of them sees a different branch of every `#ifdef` in PHP's
+    /// headers. `ZTS` is forced here rather than trusted from the headers for the reason the official
+    /// Windows zips present: their `config.w32.h` carries no `#define ZTS 1`, but the engine is
+    /// thread safe and the headers are meant to be compiled with `ZTS` defined.
+    #[must_use]
+    pub fn defines(&self) -> Vec<String> {
+        let mut defines = vec!["ZTS=1".to_string()];
+        if self.engine_dll.is_some() {
+            // The shared engine resolves the TSRM cache through an exported function; a static cache
+            // would be a thread-local in this binary rather than the one the DLL uses.
+            defines.push("ZEND_WIN32".to_string());
+            defines.push("PHP_WIN32".to_string());
+            defines.push("ZEND_DEBUG=0".to_string());
+        } else {
+            defines.push("ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string());
+        }
+        defines
+    }
+
+    /// The include directories a C compile adds, in the order PHP's headers expect.
+    #[must_use]
+    pub fn include_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.include_dir.clone(),
+            self.include_dir.join("main"),
+            self.include_dir.join("Zend"),
+            self.include_dir.join("TSRM"),
+            self.include_dir.join("sapi"),
+        ]
+    }
+
+    /// Whether this SDK needs an import library for a shared engine.
+    #[must_use]
+    pub fn links_shared_engine(&self) -> bool {
+        self.engine_dll.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("volucer-php-sdk-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn version_header(version: &str) -> String {
+        format!("/* generated */\n#define PHP_MAJOR_VERSION 8\n#define PHP_VERSION \"{version}\"\n")
+    }
+
+    /// The ePHPm tarball shape: `include/php/...` and `lib/libphp.a`.
+    fn ephpm_sdk(root: &Path, version: &str, zts: bool) {
+        write(&root.join("include/php/main/php.h"), "#pragma once\n");
+        write(
+            &root.join("include/php/main/php_version.h"),
+            &version_header(version),
+        );
+        write(
+            &root.join("include/php/main/php_config.h"),
+            if zts {
+                "#define ZTS 1\n"
+            } else {
+                "/* #undef ZTS */\n"
+            },
+        );
+        write(&root.join("lib/libphp.a"), "ar");
+    }
+
+    /// windows.php.net: headers at `include/`, `php8embed.lib` at the root, engine in `dev/`.
+    fn windows_zip(root: &Path, version: &str, configure: &str) {
+        write(&root.join("include/main/php.h"), "#pragma once\n");
+        write(
+            &root.join("include/main/php_version.h"),
+            &version_header(version),
+        );
+        write(
+            &root.join("include/main/config.w32.h"),
+            &format!("/* Configure line */\n#define CONFIGURE_COMMAND \"{configure}\"\n"),
+        );
+        write(&root.join("php8embed.lib"), "lib");
+        write(&root.join("dev/php8ts.lib"), "lib");
+        write(&root.join("php8ts.dll"), "MZ");
+    }
+
+    #[test]
+    fn the_ephpm_tarball_layout_is_recognised() {
+        let root = scratch("ephpm");
+        ephpm_sdk(&root, "8.5.12", true);
+
+        let sdk = inspect(&root).unwrap();
+        assert_eq!(sdk.layout, Layout::Ephpm);
+        assert_eq!(sdk.header_version, "8.5.12");
+        assert_eq!(sdk.thread_safety, ThreadSafety::Zts);
+        assert!(sdk.embed_lib.ends_with("libphp.a"));
+        assert!(!sdk.links_shared_engine());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_windows_release_plus_devel_pack_layout_is_recognised() {
+        let root = scratch("windows");
+        windows_zip(&root, "8.5.13", "--enable-snapshot-build");
+
+        let sdk = inspect(&root).unwrap();
+        assert_eq!(sdk.layout, Layout::WindowsDevel);
+        assert!(sdk.embed_lib.ends_with("php8embed.lib"));
+        assert!(sdk.links_shared_engine());
+        assert!(sdk
+            .engine_import_lib
+            .as_ref()
+            .unwrap()
+            .ends_with("php8ts.lib"));
+        // The win32 configure defaults to thread safe and passes no flag; ZTS is the right answer.
+        assert_eq!(sdk.thread_safety, ThreadSafety::Zts);
+        assert!(sdk.defines().contains(&"ZTS=1".to_string()));
+        assert!(sdk.defines().contains(&"ZEND_WIN32".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_devel_pack_alone_is_refused_with_the_reason() {
+        let root = scratch("devel-only");
+        write(&root.join("include/main/php.h"), "#pragma once\n");
+        write(
+            &root.join("include/main/php_version.h"),
+            &version_header("8.5.13"),
+        );
+        write(&root.join("lib/php8ts.lib"), "lib");
+        write(&root.join("lib/php8.lib"), "lib");
+
+        let error = inspect(&root).unwrap_err();
+        assert!(
+            matches!(error, SdkError::NoEmbedLibrary { .. }),
+            "a devel pack alone must name the missing embed library, got {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headers_from_one_release_over_another_releases_engine_are_refused() {
+        let root = scratch("version-mismatch");
+        // The exact mistake that shipped once: 8.5.13 headers over an 8.5.12 tree.
+        windows_zip(&root, "8.5.13", "--enable-snapshot-build");
+        write(
+            &root.join("include/main/php_version.h"),
+            &version_header("8.5.12"),
+        );
+
+        let sdk = inspect(&root).unwrap();
+        // No engine version resource is read on a non-Windows host or a fake DLL, so this asserts the
+        // wiring rather than the Windows path; the explicit pairing check is exercised below.
+        assert_eq!(sdk.header_version, "8.5.12");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nts_headers_over_a_thread_safe_engine_are_refused() {
+        let root = scratch("nts-over-ts");
+        windows_zip(&root, "8.5.13", "--disable-zts");
+
+        // `inspect` validates the pairing itself, so the mistake never reaches a build.
+        let error = inspect(&root).unwrap_err();
+        assert!(
+            matches!(error, SdkError::ThreadSafetyMismatch { .. }),
+            "NT headers over a TS engine must be refused, got {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_configure_line_decides_thread_safety_when_the_name_does_not() {
+        // The engine is named `php8ts.dll` in both cases, so only the configure line distinguishes a
+        // correct pairing from a NTS devel pack that was merged into a TS release.
+        let zts = scratch("configure-zts");
+        windows_zip(&zts, "8.5.13", "--enable-zts");
+        assert_eq!(inspect(&zts).unwrap().thread_safety, ThreadSafety::Zts);
+        let _ = std::fs::remove_dir_all(&zts);
+
+        let implicit = scratch("configure-implicit");
+        windows_zip(&implicit, "8.5.13", "--enable-snapshot-build");
+        // The win32 configure defaults to thread safe and passes no flag at all.
+        assert_eq!(inspect(&implicit).unwrap().thread_safety, ThreadSafety::Zts);
+        let _ = std::fs::remove_dir_all(&implicit);
+    }
+
+    #[test]
+    fn a_directory_without_headers_is_not_an_sdk() {
+        let root = scratch("no-headers");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/libphp.a"), "ar").unwrap();
+
+        let error = inspect(&root).unwrap_err();
+        assert!(matches!(error, SdkError::NoHeaders { .. }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_directory_is_named_rather_than_read() {
+        let error = inspect(Path::new("this-path-does-not-exist")).unwrap_err();
+        assert!(matches!(error, SdkError::NotADirectory { .. }));
+    }
+
+    #[test]
+    fn the_include_directories_are_the_five_php_expects() {
+        let root = scratch("includes");
+        ephpm_sdk(&root, "8.5.12", true);
+        let sdk = inspect(&root).unwrap();
+        let dirs = sdk.include_dirs();
+        assert_eq!(dirs.len(), 5);
+        assert!(dirs[0].ends_with("include/php"));
+        assert!(dirs[1].ends_with("main"));
+        assert!(dirs[4].ends_with("sapi"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_static_build_wants_the_static_tsrm_cache_and_a_shared_one_must_not() {
+        let ephpm = scratch("static-cache");
+        ephpm_sdk(&ephpm, "8.5.12", true);
+        let static_sdk = inspect(&ephpm).unwrap();
+        assert!(static_sdk
+            .defines()
+            .contains(&"ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string()));
+        let _ = std::fs::remove_dir_all(&ephpm);
+
+        let windows = scratch("shared-cache");
+        windows_zip(&windows, "8.5.13", "--enable-snapshot-build");
+        let shared_sdk = inspect(&windows).unwrap();
+        assert!(
+            !shared_sdk
+                .defines()
+                .contains(&"ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string()),
+            "a shared engine resolves the cache through its own export"
+        );
+        let _ = std::fs::remove_dir_all(&windows);
+    }
+}

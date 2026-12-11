@@ -21,6 +21,7 @@ This is the foundation, not a working PHP runtime yet.
 |---|---|
 | `volucer-language-protocol` | Implemented: framing, checksum negotiation, both channel halves, streaming, telemetry, round-trip tests |
 | `volucer-plugin` | Implemented: manifest, ABI negotiation, path validation, plugin discovery |
+| `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
 | PHP engine embedding (SAPI + bailout shim) | Not started |
 | `volucer-php-host` executable | Not started |
 | Volucer-side `plugin` backend | Not started; lives in the Volucer repository |
@@ -45,7 +46,6 @@ build rather than desynchronising a connection.
 ### `volucer-plugin`
 
 What a plugin package says about itself, and how Volucer finds it.
-
 - `plugin.toml` manifest: ABI, language, exact runtime version, PHP/Zend module APIs, target triple,
   entry point, extension directory, capabilities.
 - A **major** ABI mismatch is refused; a newer minor is accepted, because additions are additive.
@@ -65,22 +65,87 @@ library — which is a different artifact from a PHP runtime.
 
 ### What the SDK must contain
 
+The `volucer-php-sdk` crate knows three layouts and validates whichever it finds:
+
+**`ephpm`** — the tarball from `github.com/ephpm/php-sdk`:
+
 ```
-$PHP_SDK_PATH/
-  include/php/            PHP headers (main/, Zend/, sapi/embed/, TSRM/ for ZTS)
-  lib/
-    libphp.a              Linux and macOS
-    php8embed.lib         Windows (static embed)
+include/php/{main,Zend,TSRM,sapi}/…    headers
+lib/libphp.a                           Linux, macOS (ZTS)
+lib/php8embed.lib                      Windows (static ZTS embed)
 ```
 
-A plain PHP installation is not a substitute. A stock Windows build ships `php8.dll` and can ship
-`php8embed.lib` without `include/php`, which cannot be compiled against; that combination is a
-*runtime*, not an SDK.
+**`windows-devel`** — windows.php.net's release zip merged with its devel pack:
+
+```
+include/{main,Zend,TSRM,sapi}/…        headers (note: no `php/` level)
+php8embed.lib                          at the release root
+dev/php8ts.lib  lib/php8ts.lib         import library for php8ts.dll
+php8ts.dll                             the shared ZTS engine
+```
+
+**`windows-devel-only`** — a devel pack alone. It has headers and `lib/php8ts.lib` but no
+`php8embed.lib` and no engine, so it **cannot link**. Merging the devel pack into the release zip of
+the *same version* is what turns it into an SDK.
+
+Check any directory before building:
+
+```sh
+cargo run -p volucer-php-sdk --example inspect -- C:\php-8.5.13-zts
+```
+
+### Validated against a real Windows tree
+
+```
+layout          WindowsDevel
+embed library   C:\php-8.5.13-zts\php8embed.lib
+engine import   C:\php-8.5.13-zts\lib\php8ts.lib
+engine dll      C:\php-8.5.13-zts\php8ts.dll
+header version  8.5.13
+engine version  8.5.13
+thread safety   Zts
+shared engine   true
+defines         ZTS=1 ZEND_WIN32 PHP_WIN32 ZEND_DEBUG=0
+```
+
+Three facts about that tree are worth recording, because each was checked rather than assumed:
+
+- `php8embed.lib` contains `obj\Release_TS\sapi\embed\php_embed.obj` — five `Release_TS` paths and
+  zero non-`TS` ones. It is a genuine ZTS embed archive.
+- The engine reports `ZEND_THREAD_SAFE`, `Thread Safety => enabled` and
+  `PHP Extension Build => API20250925,TS,VS17`.
+- `config.w32.h` carries **no** `#define ZTS 1` and no `--enable-zts` in `CONFIGURE_COMMAND`. The
+  win32 configure defaults to thread safe and passes no flag, so the headers still need `-DZTS=1`
+  forced by the build script — which is exactly what `Sdk::defines()` returns.
+
+### Why the SDK checks exist
+
+Each one catches a mistake that compiles:
+
+| Check | The mistake it catches |
+|---|---|
+| headers vs engine version | a devel pack from one release merged into another release's folder |
+| `--disable-zts` over `php8ts.dll` | a NTS devel pack over a TS engine: TSRM symbols mismatch, or a crash on the second thread |
+| an embed library must exist | a devel pack alone, which would otherwise fail as a missing archive rather than as a layout mistake |
+| header version parsed, never assumed | a tree whose `include/` was not replaced when the binary was |
+
+### Build prerequisites beyond Rust
+
+| Need | Why |
+|---|---|
+| C/C++ toolchain | the SAPI wrapper, and PHP's C++ dependencies (ICU) at link time |
+| MSVC 14.44 on Windows | the toolset PHP 8.5.13 itself was built with (`PHP_LINKER_MAJOR 14`, `MINOR 44`) |
+| NASM, on x86-64 Linux | `aws-lc-sys` assembles its crypto |
+| The SDK's static dependency archives | `libssl`, `libcrypto`, `libxml2`, ICU, zlib, in dependency order |
+
+**`libclang` is not on the critical path.** Volucer's Rust side calls 57 small `ephpm_*` C functions
+and exactly two PHP ones (`php_embed_init`, `php_embed_shutdown`); every Zend struct access lives in
+the C wrapper. Those two signatures are written by hand, so `bindgen` — and its `libclang`
+requirement — can be avoided entirely for the functions the plugin needs. That is a deliberate
+simplification over copying ePHPm's binding setup, whose allowlist exists for its much larger CLI
+surface.
 
 ### Where the SDK comes from
-
-The [ePHPm](https://github.com/ephpm/ephpm) project publishes exactly this artifact for the versions
-this plugin targets, built with static-php-cli's `--build-embed`:
 
 ```sh
 # inside a checkout of github.com/ephpm/ephpm
@@ -88,18 +153,19 @@ cargo xtask php-sdk 8.5
 export PHP_SDK_PATH="$PWD/php-sdk/8.5.12-linux-x86_64-gnu"
 ```
 
-The release assets are on `github.com/ephpm/php-sdk`. Check `include/php/main/php_version.h` against
-the manifest's `runtime` before building: a mislabelled SDK otherwise produces a binary whose
-reported version disagrees with the package it ships in.
+The release assets are on `github.com/ephpm/php-sdk`. On Windows, download
+`php-8.5.13-Win32-vs17-x64.zip` **and** `php-devel-pack-8.5.13-Win32-vs17-x64.zip` from
+windows.php.net and merge them into one directory (the debug pack is optional, for symbolised
+crashes). Check `include/main/php_version.h` against the manifest's `runtime` before building.
 
-### Build prerequisites beyond Rust
+### Distributions ship NTS, and no embed library
 
-| Need | Why |
-|---|---|
-| `libclang` | `bindgen` generates the PHP bindings from the headers |
-| C/C++ toolchain | the SAPI wrapper, and PHP's own C++ dependencies (ICU) at link time |
-| NASM, on x86-64 Linux | `aws-lc-sys` assembles its crypto |
-| The SDK's static dependency archives | `libssl`, `libcrypto`, `libxml2`, ICU, zlib, and the rest, in dependency order |
+Ubuntu's and Debian's `php8.5` and `php8.5-dev` packages are **always NTS** — `main/php_config.h`
+carries `/* #undef ZTS */` — and `php8.5-dev` provides headers and `phpize` for building extension
+`.so` files, not `libphp.a`. Debian does not ship a ZTS build at all, so a Linux plugin needs an SDK
+tarball rather than apt packages. `php -i | grep "PHP Extension Build"` showing `NTS` is the
+quickest way to identify one.
+
 
 ### Why the engine work needs a C shim
 
