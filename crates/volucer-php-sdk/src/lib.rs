@@ -50,10 +50,29 @@ use std::path::{Path, PathBuf};
 pub enum Layout {
     /// `github.com/ephpm/php-sdk`: headers under `include/php`.
     Ephpm,
-    /// windows.php.net release zip merged with its devel pack.
+    /// A Unix build laid out as `include/` plus `lib/libphp.{a,so}` — what
+    /// `./configure --enable-embed` followed by a staged install produces.
+    UnixDevel,
+    /// windows.php.net release zip merged with its devel pack: `include/`, `php8embed.lib`,
+    /// `dev/php8ts.lib` and `php8ts.dll`.
     WindowsDevel,
     /// A devel pack alone: headers and static libs, but no embed library or engine.
     WindowsDevelOnly,
+}
+
+/// How the engine is linked.
+///
+/// This decides one thing that a link error would otherwise be the first evidence of: whether the
+/// TSRM cache is a thread-local **in this binary** or behind an exported accessor **in the engine**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linkage {
+    /// A static archive (`libphp.a`, `php8embed.lib` with no DLL). The cache is a thread-local here,
+    /// so `ZEND_ENABLE_STATIC_TSRMLS_CACHE` is correct.
+    Static,
+    /// A shared object (`libphp.so`, `php8ts.dll`). The cache is the engine's, resolved through
+    /// `tsrm_get_ls_cache()`; defining the static cache would give the wrapper its own thread-local
+    /// that the engine never updates.
+    Shared,
 }
 
 /// Whether an engine was built with Zend Thread Safety.
@@ -98,6 +117,8 @@ pub struct Sdk {
     pub engine_version: Option<String>,
     /// Whether the headers and the engine were built with ZTS.
     pub thread_safety: ThreadSafety,
+    /// Whether the engine is a static archive or a shared object.
+    pub linkage: Linkage,
 }
 
 /// Why an SDK directory cannot be used.
@@ -119,8 +140,9 @@ pub enum SdkError {
     },
 
     #[error(
-        "{root} has headers but no embed library (looked for lib/libphp.a and php8embed.lib); \
-         a devel pack alone is not an SDK — merge it with the matching release zip"
+        "{root} has headers but no embed library (looked for lib/libphp.a, lib/libphp.so, \
+         lib/libphp.dylib and php8embed.lib); a devel pack alone is not an SDK — merge it with \
+         the matching release zip, or build one with `--enable-embed`"
     )]
     NoEmbedLibrary {
         /// The SDK directory.
@@ -321,10 +343,14 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
 
     let header_version = header_version(&include_dir)?;
 
-    // The embed library. `libphp.a` is Unix; `php8embed.lib` sits at the root of a Windows release
-    // zip and under `lib/` in the php-sdk tarball.
+    // The embed library. `libphp.a` is a static Unix build and `libphp.so` a shared one;
+    // `php8embed.lib` sits at the root of a Windows release zip and under `lib/` in the php-sdk
+    // tarball. `--enable-embed=shared` is what a distribution-hosted Linux build produces, because
+    // `libphp.a` requires static archives of every PHP dependency, so both Unix names are expected.
     let embed_candidates = [
         root.join("lib").join("libphp.a"),
+        root.join("lib").join("libphp.so"),
+        root.join("lib").join("libphp.dylib"),
         root.join("lib").join("php8embed.lib"),
         root.join("php8embed.lib"),
     ];
@@ -335,6 +361,20 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
         .ok_or_else(|| SdkError::NoEmbedLibrary {
             root: root.display().to_string(),
         })?;
+
+    // A shared object is linked as one; an archive is linked into this binary. The distinction is
+    // read from the file name rather than the extension alone, because `php8embed.lib` is an archive
+    // while `php8ts.lib` is an import library and only the presence of the DLL makes that shared.
+    let linkage = if matches!(
+        embed_lib.extension().and_then(|e| e.to_str()),
+        Some("so" | "dylib" | "dll")
+    ) {
+        Linkage::Shared
+    } else {
+        // On Windows the static embed archive still imports the engine from `php8ts.dll`, which is
+        // resolved below; treat it as static here and let that check decide.
+        Linkage::Static
+    };
 
     // The shared engine, when this is a Windows shared build. `php8ts.lib` is an import library; a
     // static `php8embed.lib` needs none, so its absence is not an error.
@@ -352,15 +392,25 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
 
     // A devel pack alone has headers and the import library but never the embed archive; the check
     // above already refused it, so this only distinguishes the useful Windows shape.
-    let layout = if layout == Layout::WindowsDevel && engine_dll.is_none() {
+    let layout = if layout == Layout::Ephpm {
+        Layout::Ephpm
+    } else if engine_dll.is_some() {
         Layout::WindowsDevel
     } else {
-        layout
+        Layout::UnixDevel
     };
 
     let engine_version = engine_dll.as_deref().and_then(engine_version_from_dll);
 
     let thread_safety = header_thread_safety(&include_dir);
+
+    // On Windows the static embed archive imports the engine from `php8ts.dll`; a DLL anywhere in
+    // the tree makes the effective linkage shared, which is the fact the TSRM cache define turns on.
+    let linkage = if engine_dll.is_some() {
+        Linkage::Shared
+    } else {
+        linkage
+    };
 
     let sdk = Sdk {
         root: root.to_path_buf(),
@@ -375,6 +425,7 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
         header_version,
         engine_version,
         thread_safety,
+        linkage,
     };
     sdk.validate()?;
     Ok(sdk)
@@ -419,14 +470,21 @@ impl Sdk {
     #[must_use]
     pub fn defines(&self) -> Vec<String> {
         let mut defines = vec!["ZTS=1".to_string()];
-        if self.engine_dll.is_some() {
-            // The shared engine resolves the TSRM cache through an exported function; a static cache
-            // would be a thread-local in this binary rather than the one the DLL uses.
-            defines.push("ZEND_WIN32".to_string());
-            defines.push("PHP_WIN32".to_string());
-            defines.push("ZEND_DEBUG=0".to_string());
-        } else {
-            defines.push("ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string());
+        match self.linkage {
+            // The engine owns the TSRM cache and exports an accessor for it. A static cache here
+            // would be a thread-local in *this* binary that the engine never writes, so every
+            // EG()/SG() access would read a zeroed cache. Measured on a `--enable-embed=shared`
+            // Linux build: `libphp.so` exports `tsrm_get_ls_cache`, not `_tsrm_ls_cache`.
+            Linkage::Shared => {
+                if self.engine_dll.is_some() {
+                    defines.push("ZEND_WIN32".to_string());
+                    defines.push("PHP_WIN32".to_string());
+                    defines.push("ZEND_DEBUG=0".to_string());
+                }
+            }
+            Linkage::Static => {
+                defines.push("ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string());
+            }
         }
         defines
     }
@@ -443,10 +501,13 @@ impl Sdk {
         ]
     }
 
-    /// Whether this SDK needs an import library for a shared engine.
+    /// Whether this SDK links an engine that lives in a shared object.
+    ///
+    /// True for a DLL-backed Windows build and for `libphp.so`, and the difference from
+    /// [`Self::engine_dll`] is the point: an SDK can be shared without a DLL to inspect.
     #[must_use]
     pub fn links_shared_engine(&self) -> bool {
-        self.engine_dll.is_some()
+        self.linkage == Linkage::Shared
     }
 }
 
@@ -640,6 +701,7 @@ mod tests {
         let ephpm = scratch("static-cache");
         ephpm_sdk(&ephpm, "8.5.12", true);
         let static_sdk = inspect(&ephpm).unwrap();
+        assert_eq!(static_sdk.linkage, Linkage::Static);
         assert!(static_sdk
             .defines()
             .contains(&"ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string()));
@@ -655,5 +717,35 @@ mod tests {
             "a shared engine resolves the cache through its own export"
         );
         let _ = std::fs::remove_dir_all(&windows);
+    }
+
+    /// The shape a `./configure --enable-embed=shared` staged install produces on Linux.
+    fn unix_shared_sdk(root: &Path, version: &str) {
+        write(&root.join("include/main/php.h"), "#pragma once\n");
+        write(
+            &root.join("include/main/php_version.h"),
+            &version_header(version),
+        );
+        write(&root.join("include/main/php_config.h"), "#define ZTS 1\n");
+        write(&root.join("lib/libphp.so"), "\x7fELF");
+    }
+
+    #[test]
+    fn a_shared_unix_embed_is_recognised_and_must_not_define_the_static_cache() {
+        let root = scratch("unix-shared");
+        unix_shared_sdk(&root, "8.5.13");
+
+        let sdk = inspect(&root).unwrap();
+        assert_eq!(sdk.layout, Layout::UnixDevel);
+        assert_eq!(sdk.linkage, Linkage::Shared);
+        assert!(sdk.embed_lib.ends_with("libphp.so"));
+        assert_eq!(sdk.thread_safety, ThreadSafety::Zts);
+        assert!(
+            !sdk.defines()
+                .contains(&"ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string()),
+            "libphp.so exports tsrm_get_ls_cache; a static cache here would be a different variable"
+        );
+        assert!(!sdk.defines().contains(&"ZEND_WIN32".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

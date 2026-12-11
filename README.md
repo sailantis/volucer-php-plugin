@@ -163,8 +163,79 @@ crashes). Check `include/main/php_version.h` against the manifest's `runtime` be
 Ubuntu's and Debian's `php8.5` and `php8.5-dev` packages are **always NTS** — `main/php_config.h`
 carries `/* #undef ZTS */` — and `php8.5-dev` provides headers and `phpize` for building extension
 `.so` files, not `libphp.a`. Debian does not ship a ZTS build at all, so a Linux plugin needs an SDK
-tarball rather than apt packages. `php -i | grep "PHP Extension Build"` showing `NTS` is the
-quickest way to identify one.
+tarball or a source build. `php -i | grep "PHP Extension Build"` showing `NTS` is the quickest way to
+identify one.
+
+### Building one from source
+
+`scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13` produces the `UnixDevel` layout and refuses
+to finish unless the result is ZTS and exports the embed entry points. On an 12-core WSL2 host that
+is about a minute of compiling.
+
+A **release tarball** needs no `bison` or `re2c` — it ships pre-generated `zend_language_parser.c`,
+`zend_language_scanner.c` and the ini parsers. Only a git checkout regenerates them. The distro
+packages needed are `libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev libssl-dev
+libcurl4-openssl-dev pkg-config` plus `gcc g++ make`; `autoconf` and `libtool` come from the tarball's
+own `configure`.
+
+Two flags decide whether the result is usable:
+
+| Flag | Why |
+|---|---|
+| `--enable-zts` | without it the engine is NTS and every request serialises on one interpreter |
+| `--enable-embed=shared` | `=static` needs a static archive of every PHP dependency, which is what ePHPm's container pipeline exists to assemble |
+
+`--disable-all` with an explicit enable list keeps the build small; `--enable-pdo` is required
+alongside `--with-pdo-sqlite`, or configure refuses the pair.
+
+### Verified: the engine embeds and threads truly run in parallel
+
+Built from `~/php-8.5.13` on WSL2 (PHP 8.5.13, 53 MiB SDK, 289 headers, 47 MiB `libphp.so`):
+
+```
+sapi=embed zts=1 version=8.5.13
+embedded:8.5.13:1
+```
+
+The `ZTS_V`/`ZEND_THREAD_SAFE` values are 1, as a ZTS build should report. A CPU-bound scaling run
+(each thread executing 2,000,000 PHP loop iterations) is the test that distinguishes real ZTS from a
+build that merely reports it — an NTS engine serialises and the total grows linearly with thread
+count:
+
+| threads | total | per thread |
+|---:|---:|---:|
+| 1 | 0.013 s | 0.013 s |
+| 2 | 0.012 s | 0.006 s |
+| 4 | 0.018 s | 0.005 s |
+| 8 | 0.023 s | 0.003 s |
+
+Per-thread cost falls roughly in proportion to the thread count, which is parallelism rather than a
+queue. A separate isolation check had each thread set `$GLOBALS['who']` and read it back after a
+30 ms sleep: every thread saw its own value and no other, so TSRM is providing real per-thread state.
+
+### What a new thread must do
+
+Not just `ts_resource(0)`. A thread that skips `php_request_startup()` **segfaults** the moment it
+runs a script — that was measured, not assumed. The sequence is:
+
+```c
+ts_resource(0);                                  /* this thread's TSRM context */
+php_request_startup();                           /* activate a request on it   */
+zend_eval_string(...);                           /* or php_execute_script     */
+php_request_shutdown(NULL);
+```
+
+`php_embed_init()` also starts a request on the initialising thread, so a host that hands work to
+other threads shuts that one down first.
+
+### `libphp.so` is a shared engine, and that changes a define
+
+`--enable-embed=shared` exports `tsrm_get_ls_cache` as a **function**, not `_tsrm_ls_cache` as a TLS
+variable. Defining `ZEND_ENABLE_STATIC_TSRMLS_CACHE` against it would give the wrapper its own
+thread-local that the engine never writes, and every `EG()`/`SG()` access would read a zeroed cache.
+`Linkage::Shared` is what suppresses that define; the same rule covers `php8ts.dll` on Windows, which
+is why one `Linkage` enum drives both platforms rather than an `is_windows` check.
+
 
 
 ### Why the engine work needs a C shim
