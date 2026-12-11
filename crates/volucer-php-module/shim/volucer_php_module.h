@@ -208,7 +208,14 @@ typedef struct {
     vm_log_sink log;
 } vm_config;
 
-/* What the module is. Filled by vm_identity(). */
+/* What the module is. Filled by vm_identity_info().
+ *
+ * **The tag is `vm_identity_info`, not `vm_identity`, and that is not cosmetic.**
+ * In C a struct tag, a typedef name and a function name share one namespace, so
+ * `} vm_identity;` next to `int vm_identity(...)` is a compile error — the header
+ * could be included from C++ but not from C, which defeated its purpose. It was
+ * found by including this header from the host benchmark, and
+ * `tests/abi.rs::the_header_compiles_as_c` now compiles it on every run. */
 typedef struct {
     int abi_version;
     /* Non-zero when a PHP engine is linked into this build. When zero, every
@@ -226,7 +233,7 @@ typedef struct {
     /* The PHP version, e.g. "8.5.13". Not NUL-terminated. */
     const char *version;
     size_t version_len;
-} vm_identity;
+} vm_identity_info;
 
 /* -------------------------------------------------------------------------
  * Lifecycle
@@ -237,8 +244,10 @@ typedef struct {
 VM_API int vm_abi_version(void);
 
 /* Describe this module. Returns VM_OK, or VM_ERR_BAD_ARGUMENT when `out` is
- * NULL. Valid before vm_start(). */
-VM_API int vm_identity(vm_identity *out);
+ * NULL. Valid before vm_start().
+ *
+ * The entry point keeps the name `vm_identity`; only the struct tag changed. */
+VM_API int vm_identity(vm_identity_info *out);
 
 /* Start PHP in this process. Call once, from one thread.
  *

@@ -380,6 +380,46 @@ macro_rules! require_engine {
 // Tests that run with or without an engine
 // ---------------------------------------------------------------------------
 
+/// The header is a C header, so a C compiler has to accept it.
+///
+/// This is not ceremony. `vm_identity` used to be both a struct typedef and a function, which compiles
+/// as C++ and is an error in C — a struct tag, a typedef name and a function name share one namespace
+/// there. The header advertised `extern "C"` and could not actually be included from C, so the only
+/// consumer that could have used it was the one nobody wrote. Found by writing the host benchmark.
+#[test]
+fn the_header_compiles_as_c() {
+    let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("shim/volucer_php_module.h");
+    let dir = scratch("header-c");
+    let source = dir.join("include.c");
+    std::fs::write(
+        &source,
+        format!(
+            "#include \"{}\"\nint main(void) {{ vm_identity_info identity; (void)identity; return 0; }}\n",
+            header.display().to_string().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    // `-fsyntax-only` rather than linking: the question is whether the declarations parse, not whether
+    // a stub library exists.
+    let out = std::process::Command::new("cc")
+        .arg("-fsyntax-only")
+        .arg("-Wall")
+        .arg("-Werror")
+        .arg(&source)
+        .output();
+
+    let Ok(out) = out else {
+        eprintln!("skip the_header_compiles_as_c: no C compiler on this host");
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "the ABI header does not compile as C:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn the_module_reports_the_abi_it_implements() {
     let module = Module::shared();
