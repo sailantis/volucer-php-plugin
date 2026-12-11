@@ -1,0 +1,16 @@
+[package]
+name = "volucer-module"
+description = "Load a language runtime as a native module: the host side of a versioned C ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+volucer-plugin = { workspace = true }
+libloading = "0.8"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -26,6 +26,7 @@ Volucer will talk to is the next piece.
 | `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture |
 | `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK |
 | `volucer-php-module` | Implemented: `volucer_php.so`/`.dll`, a nine-function C ABI over one engine, direct in-process requests |
+| `volucer-module` | Implemented: language-neutral loader — global-visibility load, ABI check, complete symbol resolution, safe request/response views |
 | `volucer-php-host` executable | Not started |
 | Volucer-side `plugin` backend | Not started; lives in the Volucer repository |
 
@@ -162,6 +163,48 @@ it exits. libtest runs each test on a fresh thread, so the suite starts the engi
 owner thread that parks for the process's life, and attaches through a guard that detaches on drop.
 Without that, the first engine test passed and every later one saw a TSRM failure — which is the same
 constraint a real host has, for the same reason.
+
+### `volucer-module`
+
+The host side: what Volucer uses to load `volucer_php` — or any future language module — into its own
+process. It is deliberately **language-neutral**. It knows a request, a response and a versioned ABI;
+it knows nothing about PHP or Zend.
+
+```rust
+let module = volucer_module::load(Path::new(".../libvolucer_php.so"))?;
+module.start("extension_dir=/opt/php/ext\n", None)?;
+
+let view = RequestView::builder()
+    .method("GET")
+    .uri("/index.php")
+    .script("/srv/app/index.php")
+    .server("REQUEST_METHOD", "GET")
+    .build()?;
+
+let mut raw = AbiResponse::default();
+let rc = unsafe { (module.functions().execute)(view.as_raw(), &mut raw) };
+let response = unsafe { ResponseView::take(module.functions(), &mut raw) };
+```
+
+Three things happen at `load`, and each is a failure that is silent until a request is in flight if it
+is done casually:
+
+| Step | Why it is not optional |
+|---|---|
+| `dlopen` with **global** visibility | `RTLD_LOCAL` is libloading's default and is the mode in which a host-opened extension cannot resolve the engine's symbols |
+| Check the **ABI number** before any other call | the symbol names are identical across ABI versions and the layouts are not |
+| Resolve **every** symbol up front | a lazily found missing entry point is discovered mid-request, with request state live |
+
+The request is built by a **builder** rather than a nine-argument constructor: a URI and a query string
+are both `&str`, so a positional call is one silent argument swap from serving the wrong path.
+
+`ResponseView::take` copies the module's buffers and then frees them, because the module reuses those
+buffers for the next request on the same lane — a slice into them would change under its reader.
+`body_is_trustworthy` is false only for a bailout, whose body is truncated.
+
+The engine's life stays the caller's: `LoadedModule` deliberately does **not** call `stop` in `Drop`.
+Stopping runs every interpreter module's shutdown against the *starting* thread's globals, and a
+`Drop` cannot know which thread it is on.
 
 ## Building PHP
 
@@ -537,6 +580,25 @@ The module's own suite in `crates/volucer-php-module/tests/abi.rs` is 14 cases t
 | `php://input` | the body crosses without a copy |
 | four concurrent lanes | ZTS really runs them in parallel, measured by wall time |
 
+`crates/volucer-module/tests/module.rs` is 9 more that drive the module through the **safe** views
+rather than the raw structs, which is the combination a backend will actually use:
+
+| Case | What it pins |
+|---|---|
+| a missing module names the path | an operator can act on the error |
+| a file that is not a shared object is refused at open | a malformed image fails where it can be explained |
+| a stub module is refused with a reason that says so | the build has no interpreter, not the deployment |
+| identity reports language, version, module API, ZTS | the facts an extension check needs |
+| a request through the builder | the safe path end to end |
+| a POST body crosses | `php://input` without a second copy |
+| `exit()` is an outcome | the error/outcome split survives the safe layer |
+| a second start is refused | the loader does not hide the module's rule |
+| four lanes run in parallel | ZTS through the loader, measured by wall time |
+
+The engine-sharing pattern in that file is the same one the module's suite uses, and for the same
+measured reason: a per-test `start` makes each test thread the engine's owner, and its exit then tears
+the engine down under the others.
+
 ## Development
 
 ```sh
@@ -554,8 +616,7 @@ mean the same rustfmt.
 |---|---|
 | the PHP/Zend C shim and its Rust wrapper | the plugin manifest contract |
 | the loadable `volucer_php` module and its C ABI | the module loader and the ABI header |
-| the PHP engine build and SDK pinning | plugin discovery and capability negotiation |
-| `volucer-php-host` | the language protocol |
+| the PHP engine build and SDK pinning | plugin discovery and capability negotiation || `volucer-php-host` | the language protocol |
 | PHP conformance and benchmark suites | the `plugin` backend and its supervision |
 | the PHP version matrix and packaging | routing, TLS, static files, telemetry |
 
