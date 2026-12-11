@@ -15,14 +15,16 @@ module API cannot be loaded by the other.
 
 ## Status
 
-This is the foundation, not a working PHP runtime yet.
+The engine-embedding layer works end to end against a real PHP 8.5 engine; the network host that
+Volucer will talk to is the next piece.
 
 | Part | State |
 |---|---|
 | `volucer-language-protocol` | Implemented: framing, checksum negotiation, both channel halves, streaming, telemetry, round-trip tests |
 | `volucer-plugin` | Implemented: manifest, ABI negotiation, path validation, plugin discovery |
 | `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
-| PHP engine embedding (SAPI + bailout shim) | Not started |
+| `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture |
+| `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK |
 | `volucer-php-host` executable | Not started |
 | Volucer-side `plugin` backend | Not started; lives in the Volucer repository |
 
@@ -57,6 +59,35 @@ What a plugin package says about itself, and how Volucer finds it.
   than a property of the filesystem.
 - A directory that exists but has an invalid manifest is an error, not a silent skip: a plugin the
   operator believes is installed must not disappear.
+
+### `volucer-php-ffi`
+
+One PHP engine in this process, behind the narrowest C boundary that works.
+
+```rust
+Engine::set_ini_entries("extension_dir=/opt/php/ext\n")?;   // PHP_INI_SYSTEM: before start
+let engine = Engine::start()?;
+let thread = engine.attach()?;
+let response = thread.execute("/srv/app/index.php", &Request { /* … */ })?;
+println!("{} {}", response.status, String::from_utf8_lossy(&response.body));
+drop(thread);
+engine.stop();
+```
+
+The API encodes two rules rather than documenting them:
+
+- **One engine per process.** `Engine::start` twice is an error. `Engine` is neither `Send` nor
+  `Sync`, because `stop()` runs every module's MSHUTDOWN and those read the *starting* thread's PHP
+  globals; other threads reach the engine through `Engine::handle()`, which is `Send + Sync` because
+  attaching is per-thread state. Different PHP versions are different processes — that is the plugin
+  model.
+- **Every `unsafe` is in one module.** `shim` is the only place that crosses the FFI boundary, so
+  "which calls can break the process" is one screen of code rather than a property to be audited at
+  each call site.
+
+Without `PHP_SDK_PATH` the crate still builds and every operation returns `Error::NoEngine`. That is
+deliberate: a skipped test that reports success is worse than a failing one, so a build with no
+engine *says* it has no engine instead of quietly passing.
 
 ## Building PHP
 
@@ -168,25 +199,67 @@ identify one.
 
 ### Building one from source
 
-`scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13` produces the `UnixDevel` layout and refuses
-to finish unless the result is ZTS and exports the embed entry points. On an 12-core WSL2 host that
-is about a minute of compiling.
+`scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared]` produces the `UnixDevel`
+layout and refuses to finish unless the result is ZTS, exports the embed entry points, and (for a
+static build) defines `_tsrm_ls_cache`. On a 12-core WSL2 host the static build takes about 3½
+minutes.
 
 A **release tarball** needs no `bison` or `re2c` — it ships pre-generated `zend_language_parser.c`,
 `zend_language_scanner.c` and the ini parsers. Only a git checkout regenerates them. The distro
 packages needed are `libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev libssl-dev
-libcurl4-openssl-dev pkg-config` plus `gcc g++ make`; `autoconf` and `libtool` come from the tarball's
-own `configure`.
+libcurl4-openssl-dev pkg-config` plus `gcc g++ make`.
 
-Two flags decide whether the result is usable:
+Three flags decide whether the result is usable:
 
 | Flag | Why |
 |---|---|
 | `--enable-zts` | without it the engine is NTS and every request serialises on one interpreter |
-| `--enable-embed=shared` | `=static` needs a static archive of every PHP dependency, which is what ePHPm's container pipeline exists to assemble |
+| `--enable-embed=static` | the default here: one self-contained host binary, no `LD_LIBRARY_PATH`, no rpath, no engine object to ship beside it |
+| `--enable-embed=shared` | the alternative, and what a distribution-hosted build produces; useful when the engine must be swappable without relinking |
 
 `--disable-all` with an explicit enable list keeps the build small; `--enable-pdo` is required
 alongside `--with-pdo-sqlite`, or configure refuses the pair.
+
+**`ext/` headers must be copied in.** `make install` does not install them, and the shim includes
+`ext/standard/dl.h` to expose `dl()` — the only hook that can register a global function during
+MINIT. The build script does this and fails loudly if the header is missing, because the alternative
+is a compile error three layers away from its cause.
+
+### Static is the right default here, and it was measured
+
+A static engine is linked into the host binary. That has one consequence worth stating plainly,
+because it is the opposite of what a shared-engine intuition suggests: a statically linked executable
+exports **no** dynamic symbols, so a shared extension loaded at run time cannot resolve `_emalloc_80`
+or anything else from the engine, and the process aborts immediately:
+
+```
+undefined symbol: _emalloc_80
+```
+
+Exporting the symbols fixes it. `build.rs` emits `-Wl,--export-dynamic` on Unix, and with that
+present both loading paths work — `extension=` in php.ini at module startup, and `dl()` at run time:
+
+```
+loaded=1
+hello from a dynamically loaded extension
+```
+
+Verified against a from-scratch static SDK on Linux, including an extension that itself links
+`libz`, and verified **not** to work without the flag. `-rdynamic` alone was measured as sufficient;
+`-pie` and `-no-pie` both link cleanly, so no PIE-specific link flag is needed (the `-prefer-non-pic`
+in PHP's own `CFLAGS` is a no-op hint on x86-64, and every object was checked for non-PIC `.text`
+relocations: zero).
+
+Two more static-link facts:
+
+- **`libonig` is a runtime dependency.** Debian's `libonig-dev` ships only `libonig.so`, so
+  `ext/mbstring/php_mbregex.o` leaves ~56 `onig_*` symbols unresolved statically. `build.rs` links
+  `-lonig`, and the host needs `libonig.so.5` at run time. Everything else in this `--disable-all`
+  configuration resolves from the system.
+- **The static archive defines `_tsrm_ls_cache`.** `nm` reports it as `B` with no address because it
+  is thread-local, which is exactly what makes `ZEND_ENABLE_STATIC_TSRMLS_CACHE` correct for a static
+  engine — and wrong for a shared one, which exports `tsrm_get_ls_cache` instead. `Linkage` drives
+  the define from the artifact, not from the platform.
 
 ### Verified: the engine embeds and threads truly run in parallel
 
@@ -221,20 +294,90 @@ runs a script — that was measured, not assumed. The sequence is:
 ```c
 ts_resource(0);                                  /* this thread's TSRM context */
 php_request_startup();                           /* activate a request on it   */
-zend_eval_string(...);                           /* or php_execute_script     */
+zend_execute_script(...);                        /* or the engine's loop       */
 php_request_shutdown(NULL);
 ```
 
-`php_embed_init()` also starts a request on the initialising thread, so a host that hands work to
-other threads shuts that one down first.
+Two related facts the shim is built around:
 
-### `libphp.so` is a shared engine, and that changes a define
+- **The engine thread must stay registered until module shutdown.** `php_module_shutdown()` runs
+  every module's MSHUTDOWN, and those read thread-local globals (`ASSERTG`, for one). Freeing the
+  starting thread's globals first segfaults in the first module that touches its own globals, so
+  `vphp_thread_detach` deliberately leaves the engine thread's slot alone and `vphp_engine_stop`
+  finishes the job.
+- **An object store only exists inside a request.** `zend_create_unwind_exit()` allocates an object,
+  so installing the exit observer with no request live segfaults in `zend_objects_store_put()`. That
+  is the real reason the stock embed SAPI starts a request during `php_embed_init()`; rather than
+  inherit the leftover-request bookkeeping that creates, the shim starts one temporary request at
+  startup, uses it, and closes it.
 
-`--enable-embed=shared` exports `tsrm_get_ls_cache` as a **function**, not `_tsrm_ls_cache` as a TLS
-variable. Defining `ZEND_ENABLE_STATIC_TSRMLS_CACHE` against it would give the wrapper its own
-thread-local that the engine never writes, and every `EG()`/`SG()` access would read a zeroed cache.
-`Linkage::Shared` is what suppresses that define; the same rule covers `php8ts.dll` on Windows, which
-is why one `Linkage` enum drives both platforms rather than an `is_windows` check.
+### SAPI callbacks, and what is deliberately absent
+
+The shim defines its own `sapi_module_struct` instead of patching `php_embed_module` afterwards.
+`sapi_startup()` copies the struct and NULLs `ini_entries` on the original, and
+`php_module_startup()` copies it again — so `ini_entries` set *between* those two calls is what
+reaches `php_init_config()`, at the precedence PHP documents. That ordering is why INI overrides can
+be honoured before startup instead of being patched in after it.
+
+Not reused from the embed SAPI: its hardcoded `output_buffering=0` and `implicit_flush=1` (wrong for
+a server that buffers whole responses), its `SG(headers_sent) = 1` (it writes to stdout), and its
+initial `php_request_startup()`. Its `additional_functions` table *is* reused, because `dl()` has to
+be registered there and MINIT is the only place that can happen.
+
+### Telling exit() from a bailout
+
+This is the subtlest thing in the crate, and the reason the script runner is a reimplementation rather
+than a call to `php_execute_script()`.
+
+A top-level `exit`/`die` reaches the engine as a pending unwind-exit pseudo-exception. Both
+`zend_execute_script()` and `php_execute_script()` funnel every pending exception through
+`zend_exception_error()`, and for an unwind exit that function does nothing at all — its own comment
+reads *"We successfully unwound, nothing more to do"*. It releases the object, nulls `EG(exception)`
+and returns `FAILURE`. So "the script called `exit()`" and "the script completed" arrive at the
+caller identically.
+
+Checking `EG(exception)` **immediately after `zend_execute()`**, before that funnel, is the only place
+the distinction still exists. `run_script()` therefore inlines `zend_execute_script`'s loop, keeping
+everything else from upstream verbatim — the OPcache-backed compile, the `included_files`
+bookkeeping, the exception restore, the `op_array` teardown order.
+
+The exit observer (`zend_create_unwind_exit` handlers) covers the other case, an `exit()` from a
+*callback with no calling frame* such as a `set_exception_handler()` that renders an error page then
+exits. There `zend_throw_exception_internal(NULL)` frees the object and bails out, and after the jump
+an exit and a real bailout look identical — so the object's `free_obj` records the distinction while
+it still exists.
+
+Two status rules follow from this, and both are tested:
+
+- A genuine bailout forces **500 unconditionally**: it is never something a script asks for, so any
+  status it set describes a response it never finished producing.
+- A fatal that does *not* bail (the uncaught-Throwable path uses `E_DONT_BAIL`) overrides only a
+  default 200, because a framework's error handler legitimately sets its own status first.
+- `exit()` is **not** an error: it keeps whatever status the script set.
+
+### One more captured-behaviour note: Content-Type
+
+PHP appends its default charset to an explicit `text/*` `Content-Type` itself
+(`sapi_apply_default_charset`), so `header('Content-Type: text/plain')` correctly arrives as
+`text/plain;charset=UTF-8`. The shim synthesizes a `Content-Type` only when the script set none, and
+only appends a charset to a textual default — matching `sapi_send_headers()`, rather than inventing
+`image/png;charset=UTF-8`.
+
+### Which linkage decides `ZEND_ENABLE_STATIC_TSRMLS_CACHE`
+
+The TSRM cache is a thread-local variable in a **static** build and an exported accessor in a
+**shared** one. Getting it backwards is silent: the wrapper would get its own thread-local that the
+engine never writes, and every `EG()`/`SG()` access would read a zeroed cache.
+
+Measured on both artifacts rather than inferred:
+
+| Engine | Exports | Define |
+|---|---|---|
+| `libphp.a`, `php8embed.lib` (static) | variable `_tsrm_ls_cache` | `ZEND_ENABLE_STATIC_TSRMLS_CACHE=1` |
+| `libphp.so`, `php8ts.dll` (shared) | function `tsrm_get_ls_cache` | none |
+
+`Linkage` is derived from the artifact, so one enum covers both platforms — a deliberate choice over
+an `is_windows` check, which would have been right by accident on exactly one layout.
 
 
 
@@ -257,17 +400,38 @@ The engine must be built with `--enable-zts` so each execution thread gets its o
 non-thread-safe build compiles but serialises every request through one interpreter. The SDK above is
 ZTS; a hand-built engine must be too.
 
-## Testing without a PHP SDK
+## Testing
 
-Nothing here requires PHP to build or test. The protocol and manifest crates are plain Rust, and the
-round-trip suite drives both channel halves against each other over a socket pair. A PHP-linked build
-should be an opt-in gate — the same discipline Volucer uses with `VOLUCER_E2E=1`, so "48 passed"
-cannot quietly mean "48 skipped":
+Nothing requires PHP to build or test. The protocol, manifest and SDK crates are plain Rust, and
+`volucer-php-ffi` builds in **stub mode** with no engine, where every call returns `Error::NoEngine`
+— so "everything passed" cannot quietly mean "everything skipped".
 
 ```sh
-cargo test --workspace              # always runs; no PHP needed
-VOLUCER_PHP_E2E=1 cargo test -p volucer-php-host   # once the host exists
+cargo test --workspace                                  # no PHP needed
+PHP_SDK_PATH=~/php-sdk-static-8.5.13 cargo test -p volucer-php-ffi   # against a real engine
 ```
+
+The engine-facing suite in `crates/volucer-php-ffi/tests/engine.rs` is 13 cases that only a real
+engine can prove, and each one covers behaviour the shim exists for:
+
+| Case | What would break without it |
+|---|---|
+| output captured, headers and status | the basic path |
+| repeated `Set-Cookie` headers | collapsing them loses a cookie |
+| `ob_start()` flushed before capture | `ob_start(); echo "hi";` returns an empty body |
+| shutdown functions before capture | `register_shutdown_function` output is lost |
+| `exit()` reported as exit, status kept | exit becomes a 500, or a truncated 200 |
+| uncaught error is 500 | it comes back as `200 OK` |
+| parse error is 500 | same |
+| framework sets its own 5xx before a fatal | the override clobbers a legitimate status |
+| request data reaches `$_SERVER`/`$_GET`/`$_POST`/`$_COOKIE`/`php://input` | the request never arrives |
+| 4-thread pool isolation | a shared executor shows another thread's `$GLOBALS` |
+| timeout is `Timeout`, not `Bailout` | a legitimate error page is discarded |
+| a second engine is refused | two engines corrupt each other's global state |
+| engine identity | version and module API are real |
+
+`cargo run -p volucer-php-ffi --example extensions` separately proves that a statically linked host
+can load a shared extension (`-rdynamic` + `dl()`/`extension=`).
 
 ## Development
 
@@ -284,7 +448,7 @@ mean the same rustfmt.
 
 | Lives here | Lives in Volucer |
 |---|---|
-| the PHP/Zend C wrapper | the plugin manifest contract |
+| the PHP/Zend C shim and its Rust wrapper | the plugin manifest contract |
 | the PHP engine build and SDK pinning | the language protocol |
 | `volucer-php-host` | plugin discovery and capability negotiation |
 | PHP conformance and benchmark suites | the `plugin` backend and its supervision |

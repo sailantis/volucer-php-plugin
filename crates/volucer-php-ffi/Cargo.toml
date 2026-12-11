@@ -1,0 +1,16 @@
+[package]
+name = "volucer-php-ffi"
+description = "Embed one PHP engine per process: the narrow C shim, and a safe Rust wrapper over it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+volucer-php-sdk = { version = "0.1.0", path = "../volucer-php-sdk" }
+cc = "1"

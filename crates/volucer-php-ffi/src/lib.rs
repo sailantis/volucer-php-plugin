@@ -1,0 +1,995 @@
+//! A PHP engine in this process, behind one narrow C shim.
+//!
+//! # The two rules this API exists to enforce
+//!
+//! **One engine per process.** The engine owns process-global state: the module registry, the SAPI
+//! struct, signal handlers, the Zend allocator. Two engines in one address space would share all of
+//! it, so a second [`Engine::start`] returns an error rather than producing two runtimes that
+//! corrupt each other. Different PHP versions run in different processes; that is the plugin model,
+//! and this crate is the inside of one of those processes.
+//!
+//! **One PHP call per Rust frame.** PHP reports errors by `longjmp`ing through a jump buffer kept in
+//! the engine's executor globals. That jump must not cross a Rust frame, so the C shim makes every
+//! individual PHP call and returns an integer. This module turns those integers into an [`Outcome`]
+//! and copies the response out before the request is torn down.
+//!
+//! # Threading
+//!
+//! The engine starts on one thread and that thread must stay registered until the engine is stopped.
+//! Worker threads each call [`Handle::attach`]. Under ZTS every attached thread has its own executor,
+//! compiler and SAPI globals, so requests on different threads are genuinely isolated.
+//!
+//! [`Engine::handle`] is the way to reach the engine from another thread: attaching is per-thread
+//! state, not engine state, so the handle is `Send + Sync` while the engine itself is not tied to
+//! the thread that happens to hold it.
+//!
+//! # Without a PHP SDK
+//!
+//! Everything here compiles and the types are usable with no PHP installed; the operations return
+//! [`Error::NoEngine`]. `build.rs` decides, from `PHP_SDK_PATH`, whether the shim is linked.
+
+use std::ffi::CString;
+use std::fmt;
+use std::marker::PhantomData;
+use std::os::raw::{c_char, c_int, c_long};
+use std::path::Path;
+use std::ptr;
+use std::sync::OnceLock;
+
+/// Whether the C shim and a PHP engine are linked into this build.
+pub const LINKED: bool = cfg!(php_linked);
+
+/// What a request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The script ran to completion. The response is complete.
+    Ok,
+    /// The script called `exit()`/`die()`. The response is complete and keeps whatever status the
+    /// script set. This is not an error.
+    Exit,
+    /// A bailout unwound the script: out of memory, a resource limit, OPcache, or an extension
+    /// calling `zend_bailout()`. The body is truncated and the status is 500.
+    Bailout,
+    /// `max_execution_time` fired. The status is 500, but the body is a legitimate error page rather
+    /// than a truncated one.
+    Timeout,
+}
+
+impl Outcome {
+    /// Whether the captured body can be delivered as-is.
+    #[must_use]
+    pub fn body_is_trustworthy(self) -> bool {
+        matches!(self, Outcome::Ok | Outcome::Exit | Outcome::Timeout)
+    }
+}
+
+/// Why an operation could not be performed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// This build has no PHP engine linked (`PHP_SDK_PATH` was unset at build time).
+    #[error(
+        "this build of volucer-php-ffi has no PHP engine linked (set PHP_SDK_PATH and rebuild)"
+    )]
+    NoEngine,
+
+    /// An engine is already running in this process.
+    #[error("a PHP engine is already running in this process; one engine per process")]
+    AlreadyStarted,
+
+    /// The engine refused to start.
+    #[error("PHP engine startup failed: {0}")]
+    Startup(String),
+
+    /// `php_request_startup()` failed: the body could not be parsed, or a module's RINIT bailed out.
+    /// No request is active afterwards.
+    #[error("PHP request startup failed; the request body could not be parsed")]
+    RequestStartup,
+
+    /// The calling thread never attached to the engine.
+    #[error("this thread is not attached to the PHP engine")]
+    NotAttached,
+
+    /// A string contained an interior NUL byte.
+    #[error("{0} contains a NUL byte")]
+    BadString(&'static str),
+}
+
+// ---------------------------------------------------------------------------
+// FFI surface
+// ---------------------------------------------------------------------------
+
+/// Mirrors `vphp_request_info` in `shim/volucer_php.h`.
+#[repr(C)]
+struct RawRequestInfo {
+    method: *const c_char,
+    uri: *const c_char,
+    query_string: *const c_char,
+    content_type: *const c_char,
+    cookie: *const c_char,
+    body: *const c_char,
+    body_len: usize,
+    path_translated: *const c_char,
+    server_keys: *const *const c_char,
+    server_vals: *const *const c_char,
+    server_count: usize,
+    timeout_seconds: c_long,
+}
+
+/// The C shim's return codes. Kept in sync with `vphp_outcome` in `shim/volucer_php.h`.
+mod rc {
+    #![allow(dead_code)]
+    pub const OK: std::os::raw::c_int = 0;
+    pub const STARTUP_FAILED: std::os::raw::c_int = -1;
+    pub const EXIT: std::os::raw::c_int = -2;
+    pub const BAILOUT: std::os::raw::c_int = -3;
+    pub const TIMEOUT: std::os::raw::c_int = -4;
+    pub const NO_ENGINE: std::os::raw::c_int = -5;
+    pub const NOT_ATTACHED: std::os::raw::c_int = -6;
+    pub const NO_REQUEST: std::os::raw::c_int = -7;
+}
+
+/// The C shim, when PHP is linked into this build.
+#[allow(dead_code)]
+mod ffi {
+    use super::RawRequestInfo;
+    use std::os::raw::{c_char, c_int};
+
+    // `link_name` keeps the Rust names identical to the stub module, so the forwarding macro can
+    // address either backend with one spelling.
+    extern "C" {
+        #[link_name = "vphp_engine_start"]
+        pub fn engine_start() -> c_int;
+        #[link_name = "vphp_engine_stop"]
+        pub fn engine_stop();
+        #[link_name = "vphp_version"]
+        pub fn version() -> *const c_char;
+        #[link_name = "vphp_is_thread_safe"]
+        pub fn is_thread_safe() -> c_int;
+        #[link_name = "vphp_module_api"]
+        pub fn module_api() -> c_int;
+        #[link_name = "vphp_last_error"]
+        pub fn last_error() -> *const c_char;
+        #[link_name = "vphp_set_log_sink"]
+        pub fn set_log_sink(sink: Option<extern "C" fn(*const c_char, usize)>);
+        #[link_name = "vphp_set_ini_entries"]
+        pub fn set_ini_entries(ini: *const c_char) -> c_int;
+        #[link_name = "vphp_ini_set"]
+        pub fn ini_set(name: *const c_char, value: *const c_char, stage: c_int) -> c_int;
+
+        #[link_name = "vphp_thread_attach"]
+        pub fn thread_attach() -> c_int;
+        #[link_name = "vphp_thread_detach"]
+        pub fn thread_detach();
+
+        #[link_name = "vphp_request_begin"]
+        pub fn request_begin(info: *const RawRequestInfo) -> c_int;
+        #[link_name = "vphp_request_execute"]
+        pub fn request_execute(filename: *const c_char) -> c_int;
+        #[link_name = "vphp_execute"]
+        pub fn execute(filename: *const c_char, info: *const RawRequestInfo) -> c_int;
+        #[link_name = "vphp_request_finish"]
+        pub fn request_finish() -> c_int;
+
+        #[link_name = "vphp_response_valid"]
+        pub fn response_valid() -> c_int;
+        #[link_name = "vphp_response_body"]
+        pub fn response_body(out_len: *mut usize) -> *const c_char;
+        #[link_name = "vphp_response_status"]
+        pub fn response_status() -> c_int;
+        #[link_name = "vphp_response_header_count"]
+        pub fn response_header_count() -> usize;
+        #[link_name = "vphp_response_header"]
+        pub fn response_header(
+            index: usize,
+            name: *mut *const c_char,
+            name_len: *mut usize,
+            value: *mut *const c_char,
+            value_len: *mut usize,
+        ) -> c_int;
+        #[link_name = "vphp_request_log"]
+        pub fn request_log(out_len: *mut usize) -> *const c_char;
+        #[link_name = "vphp_request_had_fatal"]
+        pub fn request_had_fatal() -> c_int;
+    }
+}
+
+/// The same surface with no engine behind it.
+///
+/// Every entry point answers "there is no engine" rather than pretending to work, which is what
+/// keeps a build without a PHP SDK from looking like a passing test.
+#[allow(dead_code)]
+mod stub {
+    use super::rc;
+    use super::RawRequestInfo;
+    use std::os::raw::{c_char, c_int};
+
+    pub extern "C" fn engine_start() -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn engine_stop() {}
+    pub extern "C" fn is_thread_safe() -> c_int {
+        0
+    }
+    pub extern "C" fn module_api() -> c_int {
+        0
+    }
+    pub extern "C" fn set_log_sink(_sink: Option<extern "C" fn(*const c_char, usize)>) {}
+    pub extern "C" fn set_ini_entries(_ini: *const c_char) -> c_int {
+        -1
+    }
+    pub extern "C" fn ini_set(_n: *const c_char, _v: *const c_char, _s: c_int) -> c_int {
+        -1
+    }
+    pub extern "C" fn thread_attach() -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn thread_detach() {}
+    pub extern "C" fn request_begin(_info: *const RawRequestInfo) -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn request_execute(_f: *const c_char) -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn execute(_f: *const c_char, _i: *const RawRequestInfo) -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn request_finish() -> c_int {
+        0
+    }
+    pub extern "C" fn response_valid() -> c_int {
+        0
+    }
+    pub extern "C" fn response_status() -> c_int {
+        0
+    }
+    pub extern "C" fn response_header_count() -> usize {
+        0
+    }
+    pub extern "C" fn request_had_fatal() -> c_int {
+        0
+    }
+}
+
+// A safe facade over the two backends.
+//
+// Every `unsafe` in this crate lives here or in the two modules above, so "which calls can break the
+// process" is a handful of screens rather than a property to be checked at each call site.
+#[allow(dead_code)]
+mod shim {
+    use std::os::raw::{c_char, c_int};
+
+    use super::RawRequestInfo;
+
+    /// The engine is started once, on one thread; the shim never stores a pointer it was not given
+    /// for the duration of a call, and returns only pointers into its own thread-local buffers,
+    /// which the callers copy before the next request.
+    #[cfg(php_linked)]
+    macro_rules! forward {
+        ($($name:ident($($arg:ident : $ty:ty),*) $(-> $ret:ty)?),* $(,)?) => {
+            $(
+                pub fn $name($($arg: $ty),*) $(-> $ret)? {
+                    // SAFETY: see the module comment.
+                    unsafe { super::ffi::$name($($arg),*) }
+                }
+            )*
+        };
+    }
+
+    #[cfg(not(php_linked))]
+    macro_rules! forward {
+        ($($name:ident($($arg:ident : $ty:ty),*) $(-> $ret:ty)?),* $(,)?) => {
+            $(
+                pub fn $name($($arg: $ty),*) $(-> $ret)? {
+                    $(
+                        let _ = $arg;
+                    )*
+                    super::stub::$name($($arg),*)
+                }
+            )*
+        };
+    }
+
+    forward! {
+        engine_start() -> c_int,
+        engine_stop(),
+        is_thread_safe() -> c_int,
+        module_api() -> c_int,
+        set_log_sink(sink: Option<extern "C" fn(*const c_char, usize)>),
+        set_ini_entries(ini: *const c_char) -> c_int,
+        ini_set(name: *const c_char, value: *const c_char, stage: c_int) -> c_int,
+        thread_attach() -> c_int,
+        thread_detach(),
+        request_begin(info: *const RawRequestInfo) -> c_int,
+        request_execute(filename: *const c_char) -> c_int,
+        execute(filename: *const c_char, info: *const RawRequestInfo) -> c_int,
+        request_finish() -> c_int,
+        response_valid() -> c_int,
+        response_status() -> c_int,
+        response_header_count() -> usize,
+        request_had_fatal() -> c_int,
+    }
+
+    /// The PHP version string, or the stub marker.
+    pub fn version() -> String {
+        #[cfg(php_linked)]
+        // SAFETY: the shim returns a static NUL-terminated string.
+        unsafe {
+            super::cstr(super::ffi::version())
+        }
+        #[cfg(not(php_linked))]
+        {
+            "0.0.0 (stub)".to_string()
+        }
+    }
+
+    /// Why the last start failed, or the stub explanation.
+    pub fn last_error() -> String {
+        #[cfg(php_linked)]
+        // SAFETY: the shim returns a pointer to its own static buffer.
+        unsafe {
+            super::cstr(super::ffi::last_error())
+        }
+        #[cfg(not(php_linked))]
+        {
+            "no PHP engine linked at build time".to_string()
+        }
+    }
+
+    /// Copy the captured body out of the shim's reusable buffer.
+    pub fn response_body() -> Vec<u8> {
+        #[cfg(php_linked)]
+        {
+            let mut len = 0usize;
+            // SAFETY: the shim returns its thread-local buffer plus its length; the bytes are
+            // copied here, so nothing outlives the call.
+            unsafe {
+                let ptr = super::ffi::response_body(&mut len);
+                if ptr.is_null() || len == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec()
+                }
+            }
+        }
+        #[cfg(not(php_linked))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Fetch one captured header, as owned strings.
+    pub fn response_header(index: usize) -> Option<(String, String)> {
+        #[cfg(php_linked)]
+        {
+            let mut name: *const c_char = std::ptr::null();
+            let mut name_len = 0usize;
+            let mut value: *const c_char = std::ptr::null();
+            let mut value_len = 0usize;
+            // SAFETY: the pointers written here index into the shim's header buffer, valid until the
+            // next request on this thread, and are copied immediately.
+            let found = unsafe {
+                super::ffi::response_header(
+                    index,
+                    &mut name,
+                    &mut name_len,
+                    &mut value,
+                    &mut value_len,
+                )
+            };
+            if found == 0 {
+                return None;
+            }
+            // SAFETY: as above; read only within the reported lengths.
+            unsafe {
+                let name = std::slice::from_raw_parts(name.cast::<u8>(), name_len);
+                let value = std::slice::from_raw_parts(value.cast::<u8>(), value_len);
+                Some((
+                    String::from_utf8_lossy(name).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                ))
+            }
+        }
+        #[cfg(not(php_linked))]
+        {
+            let _ = index;
+            None
+        }
+    }
+
+    /// Copy this request's PHP log lines out of the shim's buffer.
+    pub fn request_log() -> String {
+        #[cfg(php_linked)]
+        {
+            let mut len = 0usize;
+            // SAFETY: same contract as the body.
+            unsafe {
+                let ptr = super::ffi::request_log(&mut len);
+                if ptr.is_null() || len == 0 {
+                    String::new()
+                } else {
+                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                    String::from_utf8_lossy(bytes).into_owned()
+                }
+            }
+        }
+        #[cfg(not(php_linked))]
+        {
+            String::new()
+        }
+    }
+}
+
+/// # Safety
+///
+/// `ptr` must be NUL-terminated, or null.
+#[cfg(php_linked)]
+use std::ffi::CStr;
+
+#[cfg(php_linked)]
+unsafe fn cstr(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+static LOG_SINK: OnceLock<fn(&str)> = OnceLock::new();
+
+extern "C" fn forward_log(message: *const c_char, len: usize) {
+    if message.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: PHP hands over a pointer and a length into its own buffer for the duration of the
+    // call; the sink copies out immediately.
+    let bytes = unsafe { std::slice::from_raw_parts(message.cast::<u8>(), len) };
+    if let Some(sink) = LOG_SINK.get() {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            sink(text.trim_end_matches('\n'));
+        }
+    }
+}
+
+/// The single PHP engine that may exist in this process.
+///
+/// Starting one installs process-wide state, so there is at most one and a second
+/// [`Engine::start`] is refused.
+///
+/// `Engine` is `Send + Sync` as a handle: a supervisor can keep it in an `Arc`, a `OnceLock` or its
+/// own struct. What must run on the thread that started the engine is the *stop* — module MSHUTDOWN
+/// reads that thread's PHP globals — and that is a documented requirement on [`Engine::stop`] and on
+/// [`Drop`], not a property of the type. Encoding it in the type would make the engine unusable from
+/// exactly the places it belongs, while still not preventing a wrong-thread stop.
+pub struct Engine {
+    /// Whether this handle started the engine and is therefore responsible for stopping it.
+    ///
+    /// The distinction is load-bearing: `Drop` stops the engine, so a handle that did *not* start it
+    /// must not stop it. When a failed `start()` still produced a handle, dropping it called
+    /// `engine_stop()` on the engine another handle was using, and the next PHP allocation died on a
+    /// corrupted heap — a crash hundreds of instructions away from its cause.
+    owned: bool,
+}
+
+impl Drop for Engine {
+    /// Stop the engine unless the owner already called [`Engine::stop`].
+    ///
+    /// Without this, a host that returns early on an error leaves the shim believing the engine is
+    /// live, so a later [`Engine::start`] in the same process is refused for no visible reason.
+    fn drop(&mut self) {
+        if self.owned {
+            shim::engine_stop();
+        }
+    }
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("version", &Self::version())
+            .field("thread_safe", &Self::is_thread_safe())
+            .field("module_api", &Self::module_api())
+            .finish()
+    }
+}
+
+impl Engine {
+    /// Start PHP in this process.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoEngine`] when this build has no engine linked, [`Error::Startup`] when PHP refuses
+    /// to start (the message names the cause), or [`Error::AlreadyStarted`] when one is already
+    /// running.
+    pub fn start() -> Result<Self, Error> {
+        if shim::engine_start() == rc::OK {
+            return Ok(Engine { owned: true });
+        }
+        if !LINKED {
+            return Err(Error::NoEngine);
+        }
+        let message = shim::last_error();
+        // The engine is already running in this process, started by someone else. This handle does
+        // not own it, so it must not tear it down — see the note on `owned`.
+        if message.contains("already") {
+            Err(Error::AlreadyStarted)
+        } else {
+            Err(Error::Startup(message))
+        }
+    }
+
+    /// The PHP version string, for example `"8.5.13"`.
+    #[must_use]
+    pub fn version() -> String {
+        shim::version()
+    }
+
+    /// Whether the engine was built with Zend Thread Safety.
+    #[must_use]
+    pub fn is_thread_safe() -> bool {
+        shim::is_thread_safe() != 0
+    }
+
+    /// The Zend module API number the engine was built against. An extension `.so` must have been
+    /// compiled against the same number, or loading it fails.
+    #[must_use]
+    pub fn module_api() -> i32 {
+        shim::module_api()
+    }
+
+    /// Route PHP's error-log lines to `sink`.
+    ///
+    /// The first call installs it and later calls are ignored, because the engine lives for the
+    /// process and so does its sink.
+    pub fn set_log_sink(sink: fn(&str)) {
+        let _ = LOG_SINK.set(sink);
+        shim::set_log_sink(Some(forward_log));
+    }
+
+    /// php.ini lines for the engine (`"key=value\n..."`).
+    ///
+    /// Must be called before [`Engine::start`]: PHP parses these at the end of `php_init_config()`,
+    /// which runs inside module startup, so a later call has no effect. This is how a
+    /// `PHP_INI_SYSTEM` directive such as `extension_dir` or `opcache.memory_consumption` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadString`] on an interior NUL, [`Error::Startup`] when the override is too large.
+    pub fn set_ini_entries(ini: &str) -> Result<(), Error> {
+        let ini = CString::new(ini).map_err(|_| Error::BadString("ini entries"))?;
+        if shim::set_ini_entries(ini.as_ptr()) == 0 {
+            Ok(())
+        } else {
+            Err(Error::Startup(shim::last_error()))
+        }
+    }
+
+    /// Set one INI directive on the running engine at `ZEND_INI_STAGE_RUNTIME`.
+    ///
+    /// Only a directive PHP marks `PHP_INI_ALL` or `PHP_INI_USER` is accepted here. A
+    /// `PHP_INI_SYSTEM` directive must go through [`Engine::set_ini_entries`] before start, and PHP
+    /// refuses it at this stage rather than silently ignoring it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadString`] on an interior NUL, [`Error::NoEngine`] without an engine,
+    /// [`Error::Startup`] when PHP refuses the directive.
+    pub fn set_ini(name: &str, value: &str) -> Result<(), Error> {
+        let name_c = CString::new(name).map_err(|_| Error::BadString("ini name"))?;
+        let value_c = CString::new(value).map_err(|_| Error::BadString("ini value"))?;
+        // 1 == ZEND_INI_STAGE_RUNTIME
+        if shim::ini_set(name_c.as_ptr(), value_c.as_ptr(), 1) == 0 {
+            return Ok(());
+        }
+        if !LINKED {
+            return Err(Error::NoEngine);
+        }
+        Err(Error::Startup(format!(
+            "PHP refused {name}={value} at run time; a PHP_INI_SYSTEM directive needs \
+             set_ini_entries before start"
+        )))
+    }
+
+    /// Attach the calling thread to the engine.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoEngine`] when nothing is linked.
+    pub fn attach(&self) -> Result<Thread, Error> {
+        self.handle().attach()
+    }
+
+    /// A `Send + Sync` token for attaching on other threads.
+    #[must_use]
+    pub fn handle(&self) -> Handle {
+        Handle { _private: () }
+    }
+
+    /// Stop PHP, on the thread that started it.
+    ///
+    /// Every [`Thread`] must already be dropped first: module shutdown runs each module's MSHUTDOWN,
+    /// and those read thread-local globals. Dropping the engine does this too, so calling `stop` is
+    /// about ordering rather than about correctness.
+    pub fn stop(mut self) {
+        self.owned = false;
+        shim::engine_stop();
+    }
+}
+
+/// A `Send + Sync` token that lets another thread attach to the running engine.
+///
+/// This exists so the ownership constraint is expressed where it belongs: the engine cannot be
+/// started twice, but any thread may serve requests through a handle.
+#[derive(Debug, Clone, Copy)]
+pub struct Handle {
+    _private: (),
+}
+
+impl Handle {
+    /// Attach the calling thread to the engine.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoEngine`] when nothing is linked, [`Error::Startup`] when TSRM refuses.
+    pub fn attach(self) -> Result<Thread, Error> {
+        match shim::thread_attach() {
+            0 => Ok(Thread {
+                _not_send: PhantomData,
+            }),
+            _ if !LINKED => Err(Error::NoEngine),
+            _ => Err(Error::Startup(shim::last_error())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread
+// ---------------------------------------------------------------------------
+
+/// A thread attached to the engine. Requests run on whichever thread holds one.
+///
+/// Not `Send`: attachment is per-thread state in PHP, so a token that moved to another thread would
+/// describe a registration that does not exist there.
+pub struct Thread {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Thread {
+    /// Run one script and collect its response.
+    ///
+    /// The request is started, executed and shut down before this returns, so a caller cannot
+    /// accidentally leave a request open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::RequestStartup`] when PHP could not start the request, [`Error::NoEngine`],
+    /// or [`Error::NotAttached`].
+    pub fn execute(
+        &self,
+        script: impl AsRef<Path>,
+        request: &Request<'_>,
+    ) -> Result<Response, Error> {
+        let script = to_cstring(script.as_ref().as_os_str(), "script path")?;
+        let prepared = request.prepare()?.with_path(&script);
+
+        let code = shim::execute(script.as_ptr(), &prepared.raw);
+        // The shim tears a half-started request down itself, so a failure here needs no unwinding.
+        match code {
+            rc::NO_ENGINE => Err(Error::NoEngine),
+            rc::NOT_ATTACHED => Err(Error::NotAttached),
+            rc::STARTUP_FAILED => Err(Error::RequestStartup),
+            other => {
+                let response = Response::capture(outcome_from(other));
+                // Eager teardown: destructors, session writes and extension RSHUTDOWNs then happen
+                // before the next request instead of inside it. A deferred shutdown is how a session
+                // lock ends up blocking a later request on another thread.
+                shim::request_finish();
+                Ok(response)
+            }
+        }
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        shim::thread_detach();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request / Response
+// ---------------------------------------------------------------------------
+
+/// One HTTP request as PHP will see it.
+///
+/// Every string is borrowed and only needs to live until [`Thread::execute`] returns; the shim keeps
+/// PHP's own pointers into them for exactly that long.
+#[derive(Debug, Default, Clone)]
+pub struct Request<'a> {
+    /// `"GET"`, `"POST"`, and so on.
+    pub method: &'a str,
+    /// The path, without a query string.
+    pub uri: &'a str,
+    /// The raw query string, without the leading `?`.
+    pub query_string: &'a str,
+    /// `Content-Type`, or `None` when the request has no body.
+    ///
+    /// This is what decides whether PHP parses a body at all, so `None` is a different claim from
+    /// `Some("")`.
+    pub content_type: Option<&'a str>,
+    /// The raw `Cookie` header value.
+    pub cookie: Option<&'a str>,
+    /// The whole request body.
+    pub body: &'a [u8],
+    /// `$_SERVER` entries, as `(name, value)` pairs.
+    pub server: Vec<(&'a str, &'a str)>,
+    /// Wall-clock budget for the script. `None` means no limit.
+    pub timeout: Option<u64>,
+}
+
+impl Request<'_> {
+    /// Convert to the C struct, keeping every C string alive in the returned value.
+    ///
+    /// The ownership matters: the shim stores these pointers in PHP's `SG(request_info)` and keeps
+    /// them until `php_request_shutdown()`, so they must outlive the call. A bare
+    /// `RawRequestInfo` built from temporaries would dangle on the first request that has a body.
+    fn prepare(&self) -> Result<PreparedRequest, Error> {
+        let mut prepared = PreparedRequest {
+            method: CString::new(self.method).map_err(|_| Error::BadString("method"))?,
+            uri: CString::new(self.uri).map_err(|_| Error::BadString("uri"))?,
+            query_string: CString::new(self.query_string)
+                .map_err(|_| Error::BadString("query_string"))?,
+            content_type: self
+                .content_type
+                .map(CString::new)
+                .transpose()
+                .map_err(|_| Error::BadString("content_type"))?,
+            cookie: self
+                .cookie
+                .map(CString::new)
+                .transpose()
+                .map_err(|_| Error::BadString("cookie"))?,
+            keys: Vec::with_capacity(self.server.len()),
+            vals: Vec::with_capacity(self.server.len()),
+            key_ptrs: Vec::new(),
+            val_ptrs: Vec::new(),
+            raw: RawRequestInfo {
+                method: ptr::null(),
+                uri: ptr::null(),
+                query_string: ptr::null(),
+                content_type: ptr::null(),
+                cookie: ptr::null(),
+                body: if self.body.is_empty() {
+                    ptr::null()
+                } else {
+                    self.body.as_ptr().cast()
+                },
+                body_len: self.body.len(),
+                path_translated: ptr::null(),
+                server_keys: ptr::null(),
+                server_vals: ptr::null(),
+                server_count: 0,
+                timeout_seconds: self
+                    .timeout
+                    .map_or(0, |t| c_long::try_from(t).unwrap_or(c_long::MAX)),
+            },
+        };
+
+        for (key, value) in &self.server {
+            prepared
+                .keys
+                .push(CString::new(*key).map_err(|_| Error::BadString("server variable name"))?);
+            prepared
+                .vals
+                .push(CString::new(*value).map_err(|_| Error::BadString("server variable value"))?);
+        }
+        // The pointer arrays point into `keys`/`vals`, so they are built after both are complete and
+        // never resized again.
+        prepared.key_ptrs = prepared.keys.iter().map(|c| c.as_ptr()).collect();
+        prepared.val_ptrs = prepared.vals.iter().map(|c| c.as_ptr()).collect();
+
+        prepared.raw.method = prepared.method.as_ptr();
+        prepared.raw.uri = prepared.uri.as_ptr();
+        prepared.raw.query_string = prepared.query_string.as_ptr();
+        // `None` must stay NULL: PHP uses NULL to mean "no body to parse", which is not the same as
+        // a body with an empty content type.
+        prepared.raw.content_type = prepared
+            .content_type
+            .as_ref()
+            .map_or(ptr::null(), |c| c.as_ptr());
+        prepared.raw.cookie = prepared.cookie.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        prepared.raw.server_keys = prepared.key_ptrs.as_ptr();
+        prepared.raw.server_vals = prepared.val_ptrs.as_ptr();
+        prepared.raw.server_count = prepared.key_ptrs.len();
+
+        Ok(prepared)
+    }
+}
+
+/// A [`Request`] converted to C, owning the strings its pointers reference.
+struct PreparedRequest {
+    method: CString,
+    uri: CString,
+    query_string: CString,
+    content_type: Option<CString>,
+    cookie: Option<CString>,
+    keys: Vec<CString>,
+    vals: Vec<CString>,
+    key_ptrs: Vec<*const c_char>,
+    val_ptrs: Vec<*const c_char>,
+    raw: RawRequestInfo,
+}
+
+impl PreparedRequest {
+    /// Give the shim a path-translated value, which PHP reports as
+    /// `$_SERVER['SCRIPT_FILENAME']`.
+    fn with_path(mut self, path: &CString) -> Self {
+        self.raw.path_translated = path.as_ptr();
+        self
+    }
+}
+
+/// A response copied out of PHP's buffers.
+///
+/// The copy is deliberate: the shim's buffers are reused by the next request on the same thread, so
+/// handing out a slice into them would produce a response that changes underneath its reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    /// How the script ended.
+    pub outcome: Outcome,
+    /// The HTTP status. Forced to 500 for [`Outcome::Bailout`] and [`Outcome::Timeout`].
+    pub status: u16,
+    /// Response headers, in the order PHP produced them, with repeats preserved.
+    pub headers: Vec<(String, String)>,
+    /// The response body. Truncated when [`Outcome::body_is_trustworthy`] is false.
+    pub body: Vec<u8>,
+    /// PHP's error-log lines for this request.
+    pub log: String,
+    /// Whether PHP recorded a fatal-level error.
+    pub had_fatal: bool,
+}
+
+impl Response {
+    fn capture(outcome: Outcome) -> Self {
+        let body = shim::response_body();
+
+        // Every header is kept, repeats included and in the order PHP produced them: a response can
+        // carry two Set-Cookie lines legitimately, and collapsing them would lose a cookie.
+        let count = shim::response_header_count();
+        let mut headers = Vec::with_capacity(count);
+        for index in 0..count {
+            if let Some(header) = shim::response_header(index) {
+                headers.push(header);
+            }
+        }
+
+        Response {
+            outcome,
+            status: u16::try_from(shim::response_status()).unwrap_or(500),
+            headers,
+            body,
+            log: shim::request_log(),
+            had_fatal: shim::request_had_fatal() != 0,
+        }
+    }
+
+    /// The first value of `name`, compared case-insensitively.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+impl fmt::Display for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {:?} ({} bytes)",
+            self.status,
+            self.outcome,
+            self.body.len()
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn outcome_from(code: c_int) -> Outcome {
+    match code {
+        rc::EXIT => Outcome::Exit,
+        rc::BAILOUT => Outcome::Bailout,
+        rc::TIMEOUT => Outcome::Timeout,
+        _ => Outcome::Ok,
+    }
+}
+
+fn to_cstring(value: &std::ffi::OsStr, what: &'static str) -> Result<CString, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(value.as_bytes()).map_err(|_| Error::BadString(what))
+    }
+    #[cfg(not(unix))]
+    {
+        CString::new(value.to_string_lossy().into_owned()).map_err(|_| Error::BadString(what))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_trust_covers_exit_but_not_bailout() {
+        assert!(Outcome::Ok.body_is_trustworthy());
+        assert!(Outcome::Exit.body_is_trustworthy());
+        assert!(Outcome::Timeout.body_is_trustworthy());
+        assert!(!Outcome::Bailout.body_is_trustworthy());
+    }
+
+    #[test]
+    fn header_lookup_ignores_case_and_finds_first() {
+        let response = Response {
+            outcome: Outcome::Ok,
+            status: 200,
+            headers: vec![
+                ("Set-Cookie".into(), "a=1".into()),
+                ("set-cookie".into(), "b=2".into()),
+            ],
+            body: Vec::new(),
+            log: String::new(),
+            had_fatal: false,
+        };
+        assert_eq!(response.header("SET-COOKIE"), Some("a=1"));
+        assert_eq!(response.header("missing"), None);
+    }
+
+    // Runs in stub mode on a machine with no PHP, which is what makes the "no SDK" build meaningful
+    // rather than merely compiling.
+    #[test]
+    fn stub_build_reports_no_engine_rather_than_pretending_to_work() {
+        if LINKED {
+            return;
+        }
+        assert!(matches!(Engine::start(), Err(Error::NoEngine)));
+        assert_eq!(Engine::version(), "0.0.0 (stub)");
+        assert!(!Engine::is_thread_safe());
+    }
+
+    #[test]
+    fn a_request_with_no_interior_nul_converts_to_c() {
+        let request = Request {
+            method: "POST",
+            uri: "/index.php",
+            query_string: "a=1",
+            content_type: Some("text/plain"),
+            cookie: Some("session=abc"),
+            body: b"body",
+            server: vec![("A", "1"), ("B", "2")],
+            timeout: Some(30),
+        };
+        let prepared = request.prepare().expect("converts");
+        assert_eq!(prepared.raw.server_count, 2);
+        assert_eq!(prepared.raw.body_len, 4);
+        assert_eq!(prepared.raw.timeout_seconds, 30);
+        assert!(!prepared.raw.content_type.is_null());
+    }
+
+    #[test]
+    fn an_interior_nul_is_rejected_rather_than_truncated() {
+        // Passing "a\0b" to C would silently become "a", so the conversion refuses it.
+        let request = Request {
+            method: "GET",
+            uri: "/a\0b",
+            ..Request::default()
+        };
+        assert!(matches!(request.prepare(), Err(Error::BadString("uri"))));
+    }
+}

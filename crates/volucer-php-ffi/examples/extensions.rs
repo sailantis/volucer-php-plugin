@@ -1,0 +1,71 @@
+//! Load a shared PHP extension into a statically linked host.
+//!
+//! This is the check that a static engine can still use run-time extensions, which needs the host
+//! to export its symbols (`-rdynamic`, emitted by build.rs on Unix). Without that, loading any
+//! extension aborts the process with `symbol lookup error: undefined symbol: _emalloc_80`, because a
+//! statically linked executable otherwise exports nothing to the dynamic symbol table.
+//!
+//! Point `VOLUCER_TEST_EXTENSION_DIR` at a directory containing a compiled extension; the small
+//! `dltest` fixture used by the crate's own probes will do.
+//!
+//! Note the ordering: `extension_dir` and `extension` are `PHP_INI_SYSTEM` directives, so they can
+//! only be set before the engine starts. `Engine::set_ini` refuses them at run time, by design.
+
+use std::path::PathBuf;
+
+use volucer_php_ffi::{Engine, Request};
+
+fn main() {
+    if !volucer_php_ffi::LINKED {
+        println!("no PHP engine linked; rebuild with PHP_SDK_PATH set");
+        return;
+    }
+    let dir = std::env::var_os("VOLUCER_TEST_EXTENSION_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("volucer-php-extensions"));
+    let module = std::env::var("VOLUCER_TEST_EXTENSION").unwrap_or_else(|_| "dltest".to_string());
+    println!("extension dir: {}", dir.display());
+    println!("extension:     {module}");
+
+    // Before start: these are PHP_INI_SYSTEM, so a run-time set would be refused.
+    Engine::set_ini_entries(&format!(
+        "extension_dir={}\nextension={module}\n",
+        dir.display()
+    ))
+    .expect("ini entries accepted");
+
+    let engine = Engine::start().expect("engine starts");
+    let thread = engine.attach().expect("attach");
+
+    let script = dir.join("probe.php");
+    std::fs::write(
+        &script,
+        r#"<?php
+echo 'sapi=', PHP_SAPI, "\n";
+echo 'zts=', (int) ZEND_THREAD_SAFE, "\n";
+echo 'extension_dir=', ini_get('extension_dir'), "\n";
+$module = getenv('VOLUCER_TEST_EXTENSION') ?: 'dltest';
+echo 'loaded=', (int) extension_loaded($module), "\n";
+if (function_exists('dltest_hello')) { echo dltest_hello(), "\n"; }
+"#,
+    )
+    .expect("write probe script");
+
+    let request = Request {
+        method: "GET",
+        uri: "/probe.php",
+        query_string: "",
+        content_type: None,
+        cookie: None,
+        body: b"",
+        server: vec![],
+        timeout: Some(5),
+    };
+    let response = thread.execute(&script, &request).expect("run");
+    print!("{}", String::from_utf8_lossy(&response.body));
+    if !response.log.is_empty() {
+        println!("php log:\n{}", response.log);
+    }
+    drop(thread);
+    engine.stop();
+}

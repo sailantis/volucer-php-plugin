@@ -1,22 +1,47 @@
 #!/usr/bin/env bash
 # Build a PHP embed SDK from a source tree, for the volucer-php-plugin host.
 #
-#   scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13
+#   scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared]
 #
 # Produces the `UnixDevel` layout volucer-php-sdk::inspect expects:
 #
-#   <dest>/include/{main,Zend,TSRM,sapi}   headers
-#   <dest>/lib/libphp.so                   shared ZTS embed engine
+#   <dest>/include/{main,Zend,TSRM,sapi,ext}   headers
+#   <dest>/lib/libphp.a   (static)  or  libphp.so   (shared)
 #
-# `--enable-embed=shared` rather than `=static`: the static form needs a static archive of every
-# PHP dependency (OpenSSL, ICU, libxml2, ...), which is what php-sdk's container pipeline exists to
-# assemble. A shared build links the system libraries and is what a distribution-hosted Linux build
-# can produce in minutes.
+# `static` is the default, and the right choice for a plugin host:
+#
+#   - the host is one self-contained binary per PHP version, with no
+#     LD_LIBRARY_PATH, no rpath and no engine shared object to ship beside it;
+#   - the plan already puts each PHP version in its own process, so a shared
+#     engine buys nothing that restarting would not.
+#
+# The one thing a static engine cannot do by itself is load a shared extension,
+# because a statically linked executable exports no dynamic symbols. build.rs
+# therefore links with --export-dynamic on Unix; measured working for both
+# `extension=` in php.ini and `dl()` at run time.
+#
+# `shared` remains available and is what a distribution-hosted build produces.
+#
+# Notes:
+#   - Debian's libonig-dev and libzip-dev ship only .so files, so a static
+#     engine's mbstring and zip objects cannot be resolved statically. libonig
+#     is linked as a shared library at run time instead, which is why the host
+#     has one runtime dependency.
+#   - bison and re2c are NOT needed: a release tarball ships pre-generated
+#     parsers, and only a git checkout regenerates them.
+#   - ext/ headers are copied from the source tree because `make install` does
+#     not install them, and volucer_php.c includes ext/standard/dl.h.
 set -euo pipefail
 
-SRC=${1:?usage: build-php-sdk.sh <php-source> <dest>}
-DEST=${2:?usage: build-php-sdk.sh <php-source> <dest>}
+SRC=${1:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
+DEST=${2:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
+MODE=${3:-static}
 JOBS=${JOBS:-$(nproc)}
+
+case "$MODE" in
+    static|shared) ;;
+    *) echo "mode must be 'static' or 'shared', not '$MODE'"; exit 1 ;;
+esac
 
 SRC=$(cd "$SRC" && pwd)
 mkdir -p "$(dirname "$DEST")"
@@ -24,10 +49,9 @@ DEST=$(cd "$(dirname "$DEST")" && pwd)/$(basename "$DEST")
 
 echo "==> source  $SRC"
 echo "==> dest    $DEST"
+echo "==> mode    $MODE"
 echo "==> jobs    $JOBS"
 
-# The toolchain and dev headers a ZTS embed build needs. `bison` and `re2c` are deliberately NOT in
-# this list: a release tarball ships pre-generated parsers, and only a git checkout regenerates them.
 echo "==> checking build dependencies"
 missing=()
 for pkg in libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev libssl-dev \
@@ -45,13 +69,12 @@ for cmd in gcc g++ make pkg-config; do
     command -v "$cmd" >/dev/null || { echo "missing $cmd"; exit 1; }
 done
 
-# `--disable-all` keeps the engine small and the build short; everything the host needs to serve a
-# request is enabled explicitly. `--enable-embed=shared` implies the embed SAPI, whose only exported
-# entry points are php_embed_init / php_embed_shutdown / php_embed_module.
+# `--disable-all` keeps the engine small and the build short; everything the host
+# needs to serve a request is enabled explicitly.
 cd "$SRC"
-echo "==> configuring (ZTS, shared embed)"
+echo "==> configuring (ZTS, $MODE embed)"
 ./configure \
-    --enable-embed=shared \
+    --enable-embed="$MODE" \
     --enable-zts \
     --disable-cgi \
     --disable-cli \
@@ -81,27 +104,59 @@ make -j"$JOBS" > "$DEST.make.log" 2>&1 || { echo "build failed:"; tail -40 "$DES
 echo "==> assembling $DEST"
 rm -rf "$DEST"
 mkdir -p "$DEST/lib" "$DEST/include"
-# `make install` honours INSTALL_ROOT, which is what puts the headers where they can be copied from
-# without touching /usr/local.
+# `make install` honours INSTALL_ROOT, which is what puts the headers somewhere
+# they can be copied from without touching /usr/local.
 make install INSTALL_ROOT="$DEST.stage" > "$DEST.install.log" 2>&1 \
     || { echo "install failed:"; tail -20 "$DEST.install.log"; exit 1; }
 cp -r "$DEST.stage/usr/local/include/php/." "$DEST/include/"
-cp "$DEST.stage/usr/local/lib/libphp.so" "$DEST/lib/libphp.so"
+cp "$DEST.stage/usr/local/lib/libphp."* "$DEST/lib/" 2>/dev/null || true
 rm -rf "$DEST.stage"
 
-# The engine exports an accessor rather than the TLS variable; `volucer-php-sdk` decides the cache
-# define from the linkage, and this check proves which linkage this SDK is.
-if ! nm -D --defined-only "$DEST/lib/libphp.so" | grep -q ' tsrm_get_ls_cache$'; then
-    echo "warning: libphp.so does not export tsrm_get_ls_cache; is this really a shared build?"
+# `make install` does not install extension headers, and volucer_php.c needs
+# ext/standard/dl.h to expose dl() - the only hook that can register a global
+# function during MINIT.
+if [ ! -f "$DEST/include/ext/standard/dl.h" ]; then
+    echo "==> adding extension headers"
+    mkdir -p "$DEST/include/ext"
+    cp -r "$SRC/ext/." "$DEST/include/ext/"
+    find "$DEST/include/ext" -name '.libs' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$DEST/include/ext" \( -name '*.o' -o -name '*.lo' -o -name '*.la' \) -delete 2>/dev/null || true
 fi
-for symbol in php_embed_init php_embed_shutdown php_embed_module; do
-    if ! nm -D --defined-only "$DEST/lib/libphp.so" | grep -q " $symbol\$"; then
-        echo "missing embed symbol $symbol"
+
+if [ ! -f "$DEST/include/ext/standard/dl.h" ]; then
+    echo "missing ext/standard/dl.h; dl() cannot be registered and the host will not build"
+    exit 1
+fi
+
+ENGINE=$(ls "$DEST/lib/libphp."* 2>/dev/null | head -1)
+if [ -z "$ENGINE" ]; then
+    echo "no engine in $DEST/lib"
+    exit 1
+fi
+
+for symbol in php_embed_init php_embed_shutdown; do
+    if ! nm --defined-only "$ENGINE" 2>/dev/null | grep -q " $symbol\$"; then
+        echo "missing embed symbol $symbol in $ENGINE"
         exit 1
     fi
 done
 
+if [ "$MODE" = "shared" ]; then
+    if ! nm -D --defined-only "$ENGINE" | grep -q ' tsrm_get_ls_cache$'; then
+        echo "warning: $ENGINE does not export tsrm_get_ls_cache; is this really shared?"
+    fi
+else
+    # A static archive must define the TSRM cache itself, which is exactly what
+    # makes ZEND_ENABLE_STATIC_TSRMLS_CACHE correct for this linkage. It is a
+    # thread-local variable, so nm reports it with a lower-case letter and no
+    # address of its own; matching on case here would miss the B that proves it.
+    if ! nm --defined-only "$ENGINE" 2>/dev/null | grep -qiE ' [BbDd] _tsrm_ls_cache$'; then
+        echo "warning: $ENGINE does not define _tsrm_ls_cache; the static-cache define would be wrong"
+    fi
+fi
+
 echo "==> done"
-echo "    headers: $(find "$DEST/include" -name php.h | head -1)"
-echo "    engine:  $DEST/lib/libphp.so"
+echo "    headers: $DEST/include/main/php.h"
+echo "    engine:  $ENGINE ($(du -h "$ENGINE" | cut -f1))"
 echo "verify with: cargo run -p volucer-php-sdk --example inspect -- $DEST"
+echo "build with:  PHP_SDK_PATH=$DEST cargo test -p volucer-php-ffi"

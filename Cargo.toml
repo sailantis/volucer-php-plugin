@@ -11,6 +11,8 @@ repository = "https://github.com/sailantis/volucer-php-plugin"
 
 [workspace.dependencies]
 volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
+volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
+volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }
 volucer-plugin = { version = "0.1.0", path = "crates/volucer-plugin" }
 crc32c = "0.6"
 serde = { version = "1", features = ["derive"] }
