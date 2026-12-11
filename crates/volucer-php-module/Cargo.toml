@@ -1,0 +1,24 @@
+[package]
+name = "volucer-php-module"
+description = "A loadable PHP module: one engine per process, exported to a host over a versioned C ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+# The deliverable is a shared object: `volucer_php.so`/`.dll`/`.dylib`. The `name` is separate from
+# the package name so the artifact matches the manifest's `module` key rather than the crate's.
+name = "volucer_php"
+crate-type = ["cdylib"]
+
+[dependencies]
+volucer-php-ffi = { workspace = true }
+
+[build-dependencies]
+volucer-php-sdk = { workspace = true }
+
+[dev-dependencies]
+libloading = "0.8"

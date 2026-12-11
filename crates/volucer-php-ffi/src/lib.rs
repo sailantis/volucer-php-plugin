@@ -671,24 +671,7 @@ impl Thread {
         script: impl AsRef<Path>,
         request: &Request<'_>,
     ) -> Result<Response, Error> {
-        let script = to_cstring(script.as_ref().as_os_str(), "script path")?;
-        let prepared = request.prepare()?.with_path(&script);
-
-        let code = shim::execute(script.as_ptr(), &prepared.raw);
-        // The shim tears a half-started request down itself, so a failure here needs no unwinding.
-        match code {
-            rc::NO_ENGINE => Err(Error::NoEngine),
-            rc::NOT_ATTACHED => Err(Error::NotAttached),
-            rc::STARTUP_FAILED => Err(Error::RequestStartup),
-            other => {
-                let response = Response::capture(outcome_from(other));
-                // Eager teardown: destructors, session writes and extension RSHUTDOWNs then happen
-                // before the next request instead of inside it. A deferred shutdown is how a session
-                // lock ends up blocking a later request on another thread.
-                shim::request_finish();
-                Ok(response)
-            }
-        }
+        execute_attached(script, request)
     }
 }
 
@@ -696,6 +679,50 @@ impl Drop for Thread {
     fn drop(&mut self) {
         shim::thread_detach();
     }
+}
+
+/// Run one script on a thread that is already attached to the engine.
+///
+/// This exists for hosts that manage attachment themselves — a C ABI layer cannot hold a Rust
+/// [`Thread`] token across calls, so it attaches once per lane and then executes repeatedly. Calling
+/// it on a thread that never attached is reported as [`Error::NotAttached`] rather than attempted.
+///
+/// The request is started, executed and shut down before this returns, exactly as
+/// [`Thread::execute`] does.
+///
+/// # Errors
+///
+/// The same set [`Thread::execute`] reports.
+pub fn execute_attached(
+    script: impl AsRef<Path>,
+    request: &Request<'_>,
+) -> Result<Response, Error> {
+    let script = to_cstring(script.as_ref().as_os_str(), "script path")?;
+    let prepared = request.prepare()?.with_path(&script);
+
+    let code = shim::execute(script.as_ptr(), &prepared.raw);
+    // The shim tears a half-started request down itself, so a failure here needs no unwinding.
+    match code {
+        rc::NO_ENGINE => Err(Error::NoEngine),
+        rc::NOT_ATTACHED => Err(Error::NotAttached),
+        rc::STARTUP_FAILED => Err(Error::RequestStartup),
+        other => {
+            let response = Response::capture(outcome_from(other));
+            // Eager teardown: destructors, session writes and extension RSHUTDOWNs then happen
+            // before the next request instead of inside it. A deferred shutdown is how a session
+            // lock ends up blocking a later request on another thread.
+            shim::request_finish();
+            Ok(response)
+        }
+    }
+}
+
+/// Detach the calling thread from the engine, releasing its PHP state.
+///
+/// The counterpart to [`Handle::attach`] for hosts that attach per lane and then call
+/// [`execute_attached`] repeatedly. Idempotent, and a no-op on a thread that never attached.
+pub fn detach_current_thread() {
+    shim::thread_detach();
 }
 
 // ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ Volucer will talk to is the next piece.
 | `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
 | `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture |
 | `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK |
+| `volucer-php-module` | Implemented: `volucer_php.so`/`.dll`, a nine-function C ABI over one engine, direct in-process requests |
 | `volucer-php-host` executable | Not started |
 | Volucer-side `plugin` backend | Not started; lives in the Volucer repository |
 
@@ -88,6 +89,79 @@ The API encodes two rules rather than documenting them:
 Without `PHP_SDK_PATH` the crate still builds and every operation returns `Error::NoEngine`. That is
 deliberate: a skipped test that reports success is worse than a failing one, so a build with no
 engine *says* it has no engine instead of quietly passing.
+
+### `volucer-php-module`
+
+Loadable PHP: one engine per host process, behind a nine-function C ABI. This is the `mod_php` shape —
+a request costs a function call, not a socket round trip.
+
+```c
+int abi = vm_abi_version();              /* refuse anything but VM_ABI_VERSION */
+vm_identity id;  vm_identity(&id);       /* language, version, linked, zts, module_api */
+vm_start(NULL);                           /* once, from one thread */
+vm_thread_attach();                       /* per lane, before its first request */
+vm_request req = { /* borrowed buffers */ };
+vm_response out = {0};
+if (vm_execute(&req, &out) == VM_OK) { /* out.outcome, out.status, out.body, out.headers */ }
+vm_response_free(&out);
+vm_thread_detach();
+vm_stop();                                /* on the thread that called vm_start */
+```
+
+Four rules the ABI encodes rather than documents:
+
+- **Error and outcome are separate.** `vm_execute` returns `VM_OK` whenever a response exists,
+  including one from `exit()` or a bailout; `out.outcome` says how the script ended. Folding the two
+  together reports a fatal `exit()` as a transport failure and loses PHP's error page.
+- **No Rust type crosses the boundary.** Pointers, lengths, integers and module-owned buffers only. A
+  `String`, `Vec`, `Result` or `&str` would make the contract depend on Rust's layout and version.
+- **No panic reaches the host.** A panic across `extern "C"` is undefined behaviour, so every entry
+  point that can run plugin code catches it and returns `VM_ERR_PANIC`.
+- **One engine per process, and its life is the process's.** `vm_start` twice is `VM_ERR_ALREADY_STARTED`.
+  The engine is held in a `ManuallyDrop` on the starting thread deliberately: a thread-local `Engine`
+  would run `engine_stop()` when that thread exited and tear the engine down under every other lane.
+  Measured as a batch of `SIGSEGV`s and `no PHP engine` errors before the fix.
+
+Without `PHP_SDK_PATH` the crate still builds — into a real shared object that reports
+`linked = false`, returns `VM_ERR_NO_ENGINE` from every engine call, and makes `direct_load` exit
+non-zero. A stub says it is a stub.
+
+#### A loadable module cannot embed a static engine
+
+Three probe results decided the build shape, and two of them contradict the intuition:
+
+| Probe | Result |
+|---|---|
+| Rust `cdylib` + statically linked C engine | **1** exported symbol (`module_entry`); the engine's stayed hidden, on Linux and Windows |
+| Add `-Wl,--export-dynamic` | No change — rustc also passes a `local: *` version script for `cdylib`, which wins |
+| Second version script re-exporting `*` | Works with rust-lld, **rejected by GNU ld** (`anonymous version tag cannot be combined with other version tags`) |
+| `cdylib` + **shared** engine | Exports only its own ABI; engine appears as `NEEDED` |
+
+So `build.rs` refuses a static SDK with that explanation. This is the opposite of `volucer-php-ffi`'s
+choice, and deliberately so: an *executable* exports symbols when told to, a *shared object*'s export
+table is already fixed. Same engine, different container.
+
+#### What `RTLD_GLOBAL` actually buys
+
+The header says "load with global visibility or extensions fail". True of the loader path, and
+narrower than the summary:
+
+- An extension loaded **through PHP** (`extension=`, `dl()`) resolves against the engine, because the
+  engine is a `NEEDED` dependency and PHP's own `dlopen` runs inside the engine's scope. Measured
+  working even under `RTLD_LOCAL`.
+- An extension loaded **by the host from the main program's scope** does not. Measured with a C
+  loader: `RTLD_LOCAL` → `undefined symbol: zend_wrong_parameters_count_error`; `RTLD_GLOBAL` → loads.
+
+`RTLD_GLOBAL` is therefore the default, for the case a host can actually hit. `VOLUCER_PHP_RTLD=local`
+exists so the difference can be reproduced rather than believed.
+
+#### The test harness models the host, not libtest
+
+The ABI requires `vm_start` and `vm_stop` on the same thread, and every other thread to detach before
+it exits. libtest runs each test on a fresh thread, so the suite starts the engine on a dedicated
+owner thread that parks for the process's life, and attaches through a guard that detaches on drop.
+Without that, the first engine test passed and every later one saw a TSRM failure — which is the same
+constraint a real host has, for the same reason.
 
 ## Building PHP
 
@@ -225,7 +299,7 @@ alongside `--with-pdo-sqlite`, or configure refuses the pair.
 MINIT. The build script does this and fails loudly if the header is missing, because the alternative
 is a compile error three layers away from its cause.
 
-### Static is the right default here, and it was measured
+### Static is the right default for the FFI crate, and it was measured
 
 A static engine is linked into the host binary. That has one consequence worth stating plainly,
 because it is the opposite of what a shared-engine intuition suggests: a statically linked executable
@@ -243,6 +317,11 @@ present both loading paths work — `extension=` in php.ini at module startup, a
 loaded=1
 hello from a dynamically loaded extension
 ```
+
+**This is an executable's answer, and it does not carry over to a shared object.** For
+`volucer-php-module` the reverse is true and the same flag is useless; see
+[§ A loadable module cannot embed a static engine](#a-loadable-module-cannot-embed-a-static-engine).
+Two crates, one engine, opposite linkages — the container decides which.
 
 Verified against a from-scratch static SDK on Linux, including an extension that itself links
 `libz`, and verified **not** to work without the flag. `-rdynamic` alone was measured as sufficient;
@@ -402,14 +481,22 @@ ZTS; a hand-built engine must be too.
 
 ## Testing
 
-Nothing requires PHP to build or test. The protocol, manifest and SDK crates are plain Rust, and
-`volucer-php-ffi` builds in **stub mode** with no engine, where every call returns `Error::NoEngine`
-— so "everything passed" cannot quietly mean "everything skipped".
+Nothing requires PHP to build or test. The protocol, manifest and SDK crates are plain Rust,
+`volucer-php-ffi` builds in **stub mode** with no engine, and `volucer-php-module` builds a real
+shared object that reports `linked = false` — so "everything passed" cannot quietly mean "everything
+skipped".
 
 ```sh
-cargo test --workspace                                  # no PHP needed
-PHP_SDK_PATH=~/php-sdk-static-8.5.13 cargo test -p volucer-php-ffi   # against a real engine
+cargo test --workspace                                              # no PHP needed
+PHP_SDK_PATH=~/php-sdk-static-8.5.13 cargo test -p volucer-php-ffi   # static: the FFI host
+PHP_SDK_PATH=~/php-sdk-8.5.13 cargo test -p volucer-php-module       # shared: the loadable module
+PHP_SDK_PATH=~/php-sdk-8.5.13 cargo run -p volucer-php-module --example direct_load
 ```
+
+The `direct_load` example is the Phase 0 exit criterion: it `dlopen`s the module, checks the ABI,
+starts one engine, attaches, runs a GET and a POST **and loads a real extension through `dl()`** —
+all with no socket anywhere. It exits non-zero when the module has no engine, so a stub build cannot
+report success.
 
 The engine-facing suite in `crates/volucer-php-ffi/tests/engine.rs` is 13 cases that only a real
 engine can prove, and each one covers behaviour the shim exists for:
@@ -433,6 +520,23 @@ engine can prove, and each one covers behaviour the shim exists for:
 `cargo run -p volucer-php-ffi --example extensions` separately proves that a statically linked host
 can load a shared extension (`-rdynamic` + `dl()`/`extension=`).
 
+The module's own suite in `crates/volucer-php-module/tests/abi.rs` is 14 cases that go through a real
+`dlopen`, because the contract under test *is* the C ABI:
+
+| Case | What it pins |
+|---|---|
+| ABI version, identity, language length | a host can refuse a module before calling it |
+| NULL request / response / identity | the boundary checks rather than dereferences |
+| freeing a zeroed response, twice | a host that frees on several paths is safe |
+| a request with no script | refused rather than run |
+| stub mode refuses every engine call | a build with no engine says so |
+| a second start is refused | one engine per process |
+| status, headers and body | the request path end to end |
+| `exit()` is an outcome, not a failure | the error/outcome split |
+| an uncaught error is a 500 with `had_fatal` | PHP reports it with `E_DONT_BAIL`, so only `PG(last_error_type)` reveals it |
+| `php://input` | the body crosses without a copy |
+| four concurrent lanes | ZTS really runs them in parallel, measured by wall time |
+
 ## Development
 
 ```sh
@@ -449,10 +553,15 @@ mean the same rustfmt.
 | Lives here | Lives in Volucer |
 |---|---|
 | the PHP/Zend C shim and its Rust wrapper | the plugin manifest contract |
-| the PHP engine build and SDK pinning | the language protocol |
-| `volucer-php-host` | plugin discovery and capability negotiation |
+| the loadable `volucer_php` module and its C ABI | the module loader and the ABI header |
+| the PHP engine build and SDK pinning | plugin discovery and capability negotiation |
+| `volucer-php-host` | the language protocol |
 | PHP conformance and benchmark suites | the `plugin` backend and its supervision |
 | the PHP version matrix and packaging | routing, TLS, static files, telemetry |
+
+The ABI header (`crates/volucer-php-module/shim/volucer_php_module.h`) is the shared artifact, and it
+is deliberately the *only* one: a host that includes it needs no PHP headers, no PHP libraries and no
+matching compiler.
 
 The plugin depends on published, versioned protocol crates. A plugin release pins the protocol
 version it was built against and is tested against the oldest and newest Volucer it claims to

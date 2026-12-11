@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a PHP embed SDK from a source tree, for the volucer-php-plugin host.
+# Build a PHP embed SDK from a source tree, for the volucer-php-plugin crates.
 #
 #   scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared]
 #
@@ -8,29 +8,46 @@
 #   <dest>/include/{main,Zend,TSRM,sapi,ext}   headers
 #   <dest>/lib/libphp.a   (static)  or  libphp.so   (shared)
 #
-# `static` is the default, and the right choice for a plugin host:
+# **Which mode, for which crate.** Both crates link the same engine; they need
+# opposite linkages, and the reason is the container rather than the engine:
 #
-#   - the host is one self-contained binary per PHP version, with no
-#     LD_LIBRARY_PATH, no rpath and no engine shared object to ship beside it;
-#   - the plan already puts each PHP version in its own process, so a shared
-#     engine buys nothing that restarting would not.
+#   - `volucer-php-ffi` (a test host and an example executable) uses `static`.
+#     One self-contained binary per PHP version, no LD_LIBRARY_PATH, no rpath,
+#     no engine shared object to ship beside it. A statically linked executable
+#     exports no dynamic symbols by default, so build.rs links with
+#     --export-dynamic on Unix; measured working for both `extension=` in
+#     php.ini and `dl()` at run time.
 #
-# The one thing a static engine cannot do by itself is load a shared extension,
-# because a statically linked executable exports no dynamic symbols. build.rs
-# therefore links with --export-dynamic on Unix; measured working for both
-# `extension=` in php.ini and `dl()` at run time.
+#   - `volucer-php-module` (a loadable .so/.dll) requires `shared`. A Rust
+#     cdylib exports only its own #[no_mangle] items, so a statically linked
+#     engine would be invisible to PHP extensions loaded later — measured as one
+#     exported symbol, with and without --export-dynamic, on Linux and Windows.
+#     `-rdynamic` cannot fix it (rustc's own `local: *` version script wins) and
+#     a second version script is rejected by GNU ld. With a shared engine the
+#     module exports only its ABI and lists the engine as NEEDED, which is what
+#     lets an extension resolve against it. The module's build.rs refuses a
+#     static SDK with that explanation rather than producing a broken artifact.
 #
-# `shared` remains available and is what a distribution-hosted build produces.
+# For the module, and therefore for a host that loads it:
+#
+#   PHP_SDK_PATH=~/php-sdk-8.5.13 cargo build -p volucer-php-module
+#
+# For the FFI crate's tests and examples:
+#
+#   PHP_SDK_PATH=~/php-sdk-static-8.5.13 cargo test -p volucer-php-ffi
 #
 # Notes:
 #   - Debian's libonig-dev and libzip-dev ship only .so files, so a static
 #     engine's mbstring and zip objects cannot be resolved statically. libonig
-#     is linked as a shared library at run time instead, which is why the host
-#     has one runtime dependency.
+#     is linked as a shared library at run time instead, which is why the static
+#     host has one runtime dependency.
 #   - bison and re2c are NOT needed: a release tarball ships pre-generated
 #     parsers, and only a git checkout regenerates them.
 #   - ext/ headers are copied from the source tree because `make install` does
 #     not install them, and volucer_php.c includes ext/standard/dl.h.
+#   - a `shared` build is the one that can also be used to run the module's
+#     extension proof: build a test extension against <dest>/include, then point
+#     VOLUCER_TEST_EXTENSION_DIR at it.
 set -euo pipefail
 
 SRC=${1:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
@@ -145,6 +162,12 @@ if [ "$MODE" = "shared" ]; then
     if ! nm -D --defined-only "$ENGINE" | grep -q ' tsrm_get_ls_cache$'; then
         echo "warning: $ENGINE does not export tsrm_get_ls_cache; is this really shared?"
     fi
+    # What the module needs, checked here so a broken SDK fails at build time
+    # rather than at an operator's first extension load. A module is a cdylib and
+    # exports only its own ABI, so the engine must be a dependency it can name.
+    if ! readelf -d "$ENGINE" 2>/dev/null | grep -q 'SONAME'; then
+        echo "warning: $ENGINE has no SONAME; the module's NEEDED entry would name a path"
+    fi
 else
     # A static archive must define the TSRM cache itself, which is exactly what
     # makes ZEND_ENABLE_STATIC_TSRMLS_CACHE correct for this linkage. It is a
@@ -159,4 +182,10 @@ echo "==> done"
 echo "    headers: $DEST/include/main/php.h"
 echo "    engine:  $ENGINE ($(du -h "$ENGINE" | cut -f1))"
 echo "verify with: cargo run -p volucer-php-sdk --example inspect -- $DEST"
-echo "build with:  PHP_SDK_PATH=$DEST cargo test -p volucer-php-ffi"
+if [ "$MODE" = "shared" ]; then
+    echo "build the loadable module with: PHP_SDK_PATH=$DEST cargo build -p volucer-php-module"
+    echo "prove it end to end with:       PHP_SDK_PATH=$DEST cargo run -p volucer-php-module --example direct_load"
+else
+    echo "build the FFI tests with:       PHP_SDK_PATH=$DEST cargo test -p volucer-php-ffi"
+    echo "note: this static SDK cannot back volucer-php-module; see the header."
+fi
