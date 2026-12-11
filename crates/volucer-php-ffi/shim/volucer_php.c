@@ -40,6 +40,10 @@ static char *vphp_strtok_r(char *str, const char *delim, char **saveptr) {
 #include "main/php_variables.h"
 #include "main/php_output.h"
 #include "main/php_ini.h"
+/* php_call_shutdown_functions() and php_free_shutdown_functions(). Declared here rather than in
+ * main/php_main.h, and C23 no longer accepts calling an undeclared function, so the include is
+ * required rather than tidy — found building against GCC 15. */
+#include "ext/standard/basic_functions.h"
 #include "Zend/zend.h"
 #include "Zend/zend_ini.h"
 #include "Zend/zend_execute.h"
@@ -299,6 +303,17 @@ static const zend_function_entry vphp_additional_functions[] = {
     ZEND_FE_END
 };
 
+/* The SAPI `startup` hook: one argument, returning `int`.
+ *
+ * `php_module_startup` itself takes two (`sapi_module_struct *`, `zend_module_entry *`) and returns
+ * `zend_result`, so storing it directly in this field was a pointer-type mismatch — legal in C17,
+ * rejected in C23, and rejected by any compiler given `-Wincompatible-pointer-types`. The field is
+ * invoked as `sf->startup(sf)`, so the second argument is always NULL here; PHP's own embed SAPI
+ * (`sapi/embed/php_embed.c:php_embed_startup`) wraps it exactly this way. */
+static int vphp_module_startup(sapi_module_struct *sapi_module) {
+    return php_module_startup(sapi_module, NULL);
+}
+
 /* Our own SAPI identity, rather than php_embed_module.
  *
  * sapi_startup() copies this struct into sapi_module and NULLs ini_entries on
@@ -310,7 +325,7 @@ static const zend_function_entry vphp_additional_functions[] = {
 static sapi_module_struct g_sapi_module = {
     "volucer",                     /* name */
     "Volucer PHP Runtime",         /* pretty_name */
-    php_module_startup,            /* startup: the standard module boot */
+    vphp_module_startup,           /* startup: the standard module boot, one argument */
     php_module_shutdown_wrapper,   /* shutdown */
     NULL,                          /* activate */
     NULL,                          /* deactivate */
@@ -817,13 +832,9 @@ VPHP_API void vphp_thread_detach(void) {
 
 /* -------------------------------------------------------------- request */
 
-/* The $_SERVER arrays of the request being set up. Borrowed from the caller and
- * kept until vphp_request_finish(), because PHP calls
- * register_server_variables() during php_request_startup() and may register
- * them again lazily (auto_globals_jit) at any point in the request. */
-ZEND_TLS const char *const *g_server_keys;
-ZEND_TLS const char *const *g_server_vals;
-ZEND_TLS size_t g_server_count;
+/* The `g_server_*` thread-locals are declared once, with the rest of the per-request state above.
+ * Repeating the tentative definitions here was legal in C17 and is a hard error in C23 ("redefinition
+ * of 'g_server_keys'"), which is how it was found — see the `-std=gnu17` note in build.rs. */
 
 VPHP_API int vphp_request_begin(const vphp_request_info *info) {
     if (!g_engine_running) {

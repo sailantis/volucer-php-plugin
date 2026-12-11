@@ -73,6 +73,25 @@ fn compile_shim(sdk: &Sdk) {
         .warnings(false)
         .extra_warnings(false);
 
+    // **Pin the C standard, because the compiler's default is not a stable input.**
+    //
+    // GCC 15 defaults to `-std=gnu23`, and C23 turns three things this shim used to do — each legal
+    // and unremarkable in C17, each a hard error in C23 — into build failures:
+    //
+    //   * tentative definitions of thread-locals (`ZEND_TLS`) declared in two places,
+    //   * `php_module_startup` stored in a field typed `int (*)(sapi_module_struct *)` when its real
+    //     type is `zend_result (*)(sapi_module_struct *, zend_module_entry *)`,
+    //   * `php_call_shutdown_functions`/`php_free_shutdown_functions` called without their header,
+    //     which C23 no longer accepts as an implicit declaration.
+    //
+    // All three are fixed in the shim. This pin is not what makes that build succeed; it keeps the
+    // *inputs* fixed, so the same source compiles identically on GCC 14 (C17 by default), GCC 15 (C23
+    // by default), clang and MSVC. PHP's own headers are C17 throughout and its build system assumes
+    // no more, which is the honest ceiling for this shim.
+    if !cfg!(target_env = "msvc") {
+        build.std("gnu17");
+    }
+
     for dir in sdk.include_dirs() {
         build.include(dir);
     }
