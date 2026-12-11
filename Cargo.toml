@@ -2,6 +2,13 @@
 resolver = "2"
 members = ["crates/*"]
 
+# **Temporary, and it says so.** `volucer-module` is pinned to a Volucer release tag, and no release exists
+# yet that contains it — the crate moved into the Volucer repository in the same change that added this
+# conformance suite. The patch points the pin at the local checkout so the suite is real today; deleting
+# these three lines once `v0.9.0` is tagged is the only step left.
+[patch."https://github.com/sailantis/volucer"]
+volucer-module = { path = "../volucer/crates/volucer-module" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -11,7 +18,6 @@ repository = "https://github.com/sailantis/volucer-php-plugin"
 
 [workspace.dependencies]
 volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
-volucer-module = { version = "0.1.0", path = "crates/volucer-module" }
 volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
 volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
 volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }

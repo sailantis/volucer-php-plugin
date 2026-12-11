@@ -22,3 +22,17 @@ volucer-php-sdk = { workspace = true }
 
 [dev-dependencies]
 libloading = "0.8"
+# The host side of the ABI, from the Volucer repository. **A tag, not a branch**, and that is the point: a
+# module may only use entry points that some Volucer release implements, so this pin states exactly which
+# release's ABI the conformance suite checks against. Moving it is a deliberate decision rather than
+# something a `cargo update` does.
+#
+# **The tag has to exist before this resolves.** `v0.8.0` predates the crate, so the pin names the first
+# release that ships it; until that is tagged, the suite is verified against a path dependency:
+#
+#     [patch."https://github.com/sailantis/volucer"]
+#     volucer-module = { path = "../volucer/crates/volucer-module" }
+#
+# which is what both repositories' CI do while the release is being prepared. A patch in the *workspace*
+# manifest rather than here, so this file states the real dependency and the override is visibly temporary.
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }

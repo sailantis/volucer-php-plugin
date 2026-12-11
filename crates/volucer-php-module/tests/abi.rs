@@ -301,6 +301,21 @@ unsafe fn load_globally(path: &Path) -> Result<Library, String> {
     unsafe { Library::new(path) }.map_err(|e| format!("LoadLibrary({}): {e}", path.display()))
 }
 
+/// The artifact names valid on the *current* platform.
+///
+/// Only names this platform can load are listed, and that is a fix rather than tidiness. A workspace shared
+/// between Windows and WSL leaves both `libvolucer_php.so` and `volucer_php.dll` in `target/debug`, so a list
+/// offering all three names picked the foreign one and reported `LoadLibraryExW failed` — which reads like a
+/// broken module rather than a stale file from the other platform. Measured: fourteen of fourteen cases failed
+/// that way after a WSL build wrote its `.so` into the shared target directory. A test must not load another
+/// platform's binary at all.
+#[cfg(windows)]
+const MODULE_NAMES: &[&str] = &["volucer_php.dll"];
+#[cfg(target_os = "macos")]
+const MODULE_NAMES: &[&str] = &["libvolucer_php.dylib"];
+#[cfg(all(unix, not(target_os = "macos")))]
+const MODULE_NAMES: &[&str] = &["libvolucer_php.so"];
+
 /// The built module, beside the test binary.
 fn module_path() -> PathBuf {
     if let Some(path) = std::env::var_os("VOLUCER_PHP_MODULE") {
@@ -311,18 +326,15 @@ fn module_path() -> PathBuf {
     if dir.file_name().is_some_and(|name| name == "deps") {
         dir.pop();
     }
-    for name in [
-        "libvolucer_php.so",
-        "volucer_php.dll",
-        "libvolucer_php.dylib",
-    ] {
+    for name in MODULE_NAMES {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return candidate;
         }
     }
     panic!(
-        "no module found beside {}; set VOLUCER_PHP_MODULE to the built shared object",
+        "no {} found beside {}; set VOLUCER_PHP_MODULE to the built shared object",
+        MODULE_NAMES.join(" or "),
         dir.display()
     );
 }
