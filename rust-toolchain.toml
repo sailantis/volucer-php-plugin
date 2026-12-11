@@ -1,0 +1,7 @@
+# The same channel Volucer pins, so "clean here" and "clean in Volucer" mean the same rustfmt.
+#
+# `rust-version` in Cargo.toml is the separate MSRV promise; this file only fixes the version the
+# formatter and linter run as, because rustfmt's layout is not stable across releases.
+[toolchain]
+channel = "1.99"
+components = ["rustfmt", "clippy"]
