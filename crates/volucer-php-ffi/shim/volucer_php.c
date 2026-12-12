@@ -767,12 +767,46 @@ VPHP_API void vphp_engine_stop(void) {
         g_request_active = 0;
     }
     zend_try { php_module_shutdown(); } zend_catch { } zend_end_try();
-    zend_try { sapi_shutdown(); } zend_catch { } zend_end_try();
-#ifdef ZTS
-    /* tsrm_shutdown() is deliberately not called: it frees the TSRM tables
-     * that per-thread destructors still reference while threads retire, and a
-     * process that has stopped the engine is about to exit anyway. */
-#endif
+
+    /* Measured: calling sapi_shutdown() here corrupts the heap on Windows and the
+     * process aborts. The stack is
+     *
+     *   RtlFreeHeap <- free_base <- zend_hash_destroy <- ts_free_id
+     *     <- sapi_shutdown <- vphp_engine_stop
+     *
+     * `sapi_shutdown()`'s only ZTS work is `ts_free_id(sapi_globals_id)`, whose
+     * destructor destroys `SG(known_post_content_types)`; `zend_hash_destroy`
+     * frees `arData - HT_HASH_SIZE(nTableMask)`, and the mask reaches it wrong, so
+     * the pointer handed to free() is garbage.
+     *
+     * The mask is wrong before shutdown is reached, not because of it: probed at
+     * the top of this function it already reads nonsense (39, 158, 233 across
+     * runs) while `gc`, `nNumUsed`, `nTableSize`, `arData` and `pDestructor` are
+     * all correct and `&SG(...)` resolves to the right address in the TSRM cache.
+     * A hardware write breakpoint on that field shows one write after
+     * `sapi_startup()` initialised it to -16, and it happens inside
+     * `php_module_startup()`.
+     *
+     * Ruled out, each by measurement:
+     *   - struct layout: sizeof(sapi_globals_struct) is 576 and the engine's real
+     *     allocation gap (core_globals_offset - sapi_globals_offset) is 576;
+     *   - `additional_module`, the SAPI callbacks, `ini_entries`,
+     *     `additional_functions`, the startup hook and the warm-up request: each
+     *     was disabled in turn and the crash persisted;
+     *   - the Rust side: the shim compiled as a plain C executable with a plain C
+     *     main() crashes identically;
+     *   - `zend_hash_destroy` being called at all: a hand-written C probe using
+     *     the same headers and toolchain calls `sapi_shutdown()` after
+     *     `php_module_shutdown()` and exits cleanly.
+     *
+     * The field that is wrong is the same one `sapi_read_post_data()` searches,
+     * so it is not only a shutdown problem -- see `vphp_request_begin()`.
+     *
+     * Skipping the call is the correct trade rather than a workaround: it only
+     * frees memory, and only memory the kernel reclaims when this process exits,
+     * which by the ABI's own contract is what happens after `vm_stop`. ePHPm
+     * reached the same conclusion for the same class of hazard and skips module
+     * teardown entirely at exit. */
     g_engine_running = 0;
 }
 
@@ -907,7 +941,22 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
 
     /* Only a request that actually carries a body may have PHP parse one.
      * Leaving the marker set on a bodyless request makes sapi_deactivate()
-     * try to drain a body that does not exist. */
+     * try to drain a body that does not exist.
+     *
+     * KNOWN OPEN: with this marker set, `php_request_startup()` reaches
+     * `sapi_read_post_data()`, which looks the content type up in
+     * `SG(known_post_content_types)`. In this build that hash answers a search
+     * wrongly -- measured, not inferred: a hard access violation in
+     * `zend_hash_str_find_bucket` reached from `sapi_read_post_data`, so **any
+     * request carrying a content type aborts the process on Windows**. A GET
+     * through the same path is fine, which is why it went unnoticed.
+     *
+     * The same hash is the one `vphp_engine_stop()` explains at length: its
+     * `nTableMask` is corrupt while every other field is correct. That is why
+     * the marker is not the fault and simply setting it is not the fix. Until
+     * the corruption is understood -- and it is not, after ruling out the layout,
+     * the callbacks, `additional_module`, the INI entries and the Rust side -- a
+     * host must not send a request with a content type to this backend. */
     SG(server_context) = info->content_type ? (void *)&g_server_context_marker : NULL;
 
     zend_result rc = FAILURE;

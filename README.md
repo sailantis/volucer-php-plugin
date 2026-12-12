@@ -527,9 +527,17 @@ PHP_SDK_PATH=~/php-sdk-8.5.13 cargo run -p volucer-php-module --example direct_l
 ```
 
 The `direct_load` example is the Phase 0 exit criterion: it `dlopen`s the module, checks the ABI,
-starts one engine, attaches, runs a GET and a POST **and loads a real extension through `dl()`** —
-all with no socket anywhere. It exits non-zero when the module has no engine, so a stub build cannot
-report success.
+starts one engine, attaches, runs a GET **and loads a real extension through `dl()`** — all with no
+socket anywhere. It exits non-zero when the module has no engine, so a stub build cannot report
+success.
+
+> **Open on Windows: a request carrying a content type aborts the process.** A POST reaches
+> `sapi_read_post_data()`, which searches `SG(known_post_content_types)`; in this SDK that hash answers a
+> lookup wrongly and the search faults. A GET through the same path is fine. See the note in
+> `vphp_request_begin()` — this is the same corrupted `nTableMask` that used to abort shutdown, and it is
+> not understood yet.
+
+
 
 The engine-facing suite in `crates/volucer-php-ffi/tests/engine.rs` is 13 cases that only a real
 engine can prove, and each one covers behaviour the shim exists for:
@@ -552,6 +560,13 @@ engine can prove, and each one covers behaviour the shim exists for:
 
 `cargo run -p volucer-php-ffi --example extensions` separately proves that a statically linked host
 can load a shared extension (`-rdynamic` + `dl()`/`extension=`).
+
+`crates/volucer-php-module/tests/stop.rs` is one case, and it exists because nothing else in the tree
+covered shutdown: every other engine test shares one `OnceLock` engine and never stops it, because
+stopping tears down state the rest of the binary is still using. That left `vm_stop` completely
+unexercised — it corrupted the heap on Windows and **no test could fail**. This one runs
+start → request → detach → stop in a subprocess and asserts a normal exit, so an abort during shutdown
+is observable rather than fatal to the suite.
 
 The module's own suite in `crates/volucer-php-module/tests/abi.rs` is 14 cases that go through a real
 `dlopen`, because the contract under test *is* the C ABI:

@@ -123,8 +123,12 @@ type LastError = unsafe extern "C" fn() -> *const c_char;
 ///
 /// `vm_stop` is deliberately **not** resolved here. Stopping the engine would tear it down under every
 /// other test in the binary, and a per-test process would make each test pay a full engine start. The
-/// full lifecycle — start, attach, request, detach, stop — is covered end to end by the `direct_load`
-/// example, which runs in its own process precisely so it can stop what it started.
+/// lifecycle is covered instead by `tests/stop.rs`, which runs start → request → detach → stop in a
+/// subprocess so that an abort during shutdown is observable rather than fatal to this suite.
+///
+/// That used to point at the `direct_load` example, and the pointer was wrong in a way that mattered:
+/// nothing in this repository called `vm_stop`, so when it corrupted the heap on Windows no test could
+/// fail, and the example's crash on the way to shutdown was misread as a second-request bug.
 struct Module {
     version: AbiVersion,
     identity: Identity,
