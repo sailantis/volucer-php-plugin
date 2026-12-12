@@ -591,6 +591,69 @@ cargo fmt --all --check
 `rust-toolchain.toml` pins the channel to the one Volucer pins, so "clean here" and "clean there"
 mean the same rustfmt.
 
+## What the direct path costs, measured
+
+The premise of this module is that removing the transport hop makes a request cheaper. **Measured on
+a dedicated host, it does not** — and the module is not why.
+
+12-core Xeon with a dedicated 8-core load generator on a separate machine, interleaved rounds,
+warm-up discarded, the same page and the same PHP 8.5.13 build in every arm:
+
+| | rps @c=32 | rps @c=64 | rps @c=128 | p50 @c=64 |
+|---|---:|---:|---:|---:|
+| ePHPm `per_request`, nothing in front | 81,412 | 84,060 | 83,448 | 0.72 ms |
+| → ePHPm through `upstream` (one hop) | 39,268 | 45,635 | 50,609 | 1.32 ms |
+| → this module (no hop) | 37,239 | 37,609 | 37,951 | 1.68 ms |
+
+This module is 0.95, 0.82 and 0.75 of the hop it removes, and p50 is worse at every concurrency.
+Deleting the socket made the request slower.
+
+### The module is fast; the front-end it composes with is not
+
+Called directly from C — no HTTP, no Volucer, one engine with one pre-attached thread per lane — it
+does **256,045 rps at 3.91 µs per request** across six lanes (71.9k at one, 125.6k at two, 236.7k at
+four). A `per_request` PHP request through this ABI costs about four microseconds.
+
+Through Volucer it manages 37.6k, and three numbers say the cost is Volucer's per-request dispatch
+rather than anything this module does:
+
+| | rps |
+|---|---:|
+| Volucer serving a **static file** (no interpreter, no backend, no dispatch) | ~199,800 |
+| Volucer → `attach` (different backend, different transport, forked children) | ~36,400 |
+| Volucer → this module | ~37,600 |
+| Volucer → `upstream` to ePHPm, which answers 84,000 alone | ~45,600 |
+
+`attach` and this module land within 3% of each other while sharing no code below the dispatcher.
+The front-end has ~200k of headroom with no backend and every backend arrives at 36–50k. That is the
+thing to fix before any claim about in-process PHP can be made.
+
+### One contribution this module does make
+
+Arming the per-request deadline costs ~3%: 38.5k with `request_timeout_ms` against 39.1k without, at
+c=128. Arming it writes a process-global INI entry under a mutex — `zend_alter_ini_entry_chars`
+mutates the shared `ini_directives` hash, and two threads doing it concurrently corrupt it, measured
+as a `SIGSEGV` — plus a `zend_set_timeout`. Small, real, and not the 45% gap.
+
+### How to measure it without repeating the mistakes
+
+Each rule cost a wrong answer:
+
+- **The generator must be a separate host.** A co-located `wrk` caps near 70k on a 12-thread box and
+  every arm then reads the same number.
+- **Bind the server to the LAN address and probe it at the same address the generator uses.** A
+  harness waiting on `127.0.0.1` while the arm listens on `eth0` reports "failed to start" for a
+  server whose log says it is ready — that cost an hour here.
+- **Pin by physical core.** `0-7` on a 6-core-with-SMT machine is four cores, not eight.
+- **Refuse to run beside a stray server.** One leaked process moved every number by ~40% and read as
+  arm variance.
+- **Discard the first round.** It was 30–60% low on every arm.
+- **Keep an origin *behind* Volucer on loopback**, or you add a network round trip to the hop under
+  test.
+
+The harness is at `E:\Sailantis\volucer-bench` on the development machine, outside this repository:
+it drives ePHPm, Volucer, the module and `wrk`, and ePHPm is a 150 MB binary.
+
 ## Repository boundary
 
 | Lives here | Lives in Volucer |
