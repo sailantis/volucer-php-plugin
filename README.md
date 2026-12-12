@@ -593,8 +593,12 @@ mean the same rustfmt.
 
 ## What the direct path costs, measured
 
-The premise of this module is that removing the transport hop makes a request cheaper. **Measured on
-a dedicated host, it does not** — and the module is not why.
+The premise of this module is that removing the transport hop makes a request cheaper. The first two
+measurements on a dedicated host said it made the request **slower**. The third says it makes it
+faster, and the difference between them is a bug in Volucer's dispatch path rather than anything this
+module does.
+
+### What the wrong answer was
 
 12-core Xeon with a dedicated 8-core load generator on a separate machine, interleaved rounds,
 warm-up discarded, the same page and the same PHP 8.5.13 build in every arm:
@@ -605,40 +609,80 @@ warm-up discarded, the same page and the same PHP 8.5.13 build in every arm:
 | → ePHPm through `upstream` (one hop) | 39,268 | 45,635 | 50,609 | 1.32 ms |
 | → this module (no hop) | 37,239 | 37,609 | 37,951 | 1.68 ms |
 
-This module is 0.95, 0.82 and 0.75 of the hop it removes, and p50 is worse at every concurrency.
-Deleting the socket made the request slower.
+This was read as "deleting the socket made the request slower". **It was Volucer's
+`request_relayed_async` missing an arm for `embedded_language`**, so an embedded request fell through
+to the blocking dispatch and parked a `tokio` runtime thread for its whole duration.
 
-### The module is fast; the front-end it composes with is not
+The measurement that exposed it needed no code: vary only `[server] threads`, leave `lanes` at 6.
 
-Called directly from C — no HTTP, no Volucer, one engine with one pre-attached thread per lane — it
-does **256,045 rps at 3.91 µs per request** across six lanes (71.9k at one, 125.6k at two, 236.7k at
-four). A `per_request` PHP request through this ABI costs about four microseconds.
+| `[server] threads` | 2 | 4 | 8 | 12 |
+|---|---:|---:|---:|---:|
+| rps, before the fix | 9,258 | 16,024 | 24,744 | 27,501 |
+| rps, after the fix | 34,498 | 32,860 | 30,840 | 31,676 |
 
-Through Volucer it manages 37.6k, and three numbers say the cost is Volucer's per-request dispatch
-rather than anything this module does:
+A backend that answers asynchronously cannot care how many runtime threads exist. Throughput almost
+exactly proportional to that number *is* the bug.
 
-| | rps |
-|---|---:|
-| Volucer serving a **static file** (no interpreter, no backend, no dispatch) | ~199,800 |
-| Volucer → `attach` (different backend, different transport, forked children) | ~36,400 |
-| Volucer → this module | ~37,600 |
-| Volucer → `upstream` to ePHPm, which answers 84,000 alone | ~45,600 |
+### The corrected measurement
 
-`attach` and this module land within 3% of each other while sharing no code below the dispatcher.
-The front-end has ~200k of headroom with no backend and every backend arrives at 36–50k. That is the
-thing to fix before any claim about in-process PHP can be made.
+Same rig, same page, same build, the fix as the only variable:
+
+| | rps @c=32 | rps @c=64 | rps @c=128 | p50 @c=64 |
+|---|---:|---:|---:|---:|
+| ePHPm `per_request`, nothing in front | 42,207 | 45,694 | 45,620 | 1.27 ms |
+| → ePHPm through `upstream` (one hop) | 25,656 | 31,344 | 32,954 | 1.93 ms |
+| → this module (no hop) | **29,418** | **31,931** | **32,655** | 1.87 ms |
+
+This module is now **1.15, 1.02 and 0.995** of the hop it removes. Isolating just this module's arm,
+three interleaved rounds that all agreed:
+
+| | c=32 | c=128 | p50 @c=128 |
+|---|---:|---:|---:|
+| before the fix | 22,403 | 22,782 | 5.52 ms |
+| after the fix | 29,611 | 32,765 | 3.74 ms |
+
+**+32% at c=32, +44% at c=128, p50 down 32%, p99 down 34%.**
+
+Absolute rates differ between the two runs above (ePHPm alone: 83k against 45k) with no change to
+either binary, so only ratios from an interleaved run are comparable. The harness names its binary
+explicitly for the same reason: an exported `VOLUCER` pointing at a build that predated this backend
+silently turned a three-arm run into a two-arm one.
+
+### The module is fast; the numbers say so directly
+
+Called from C — no HTTP, no Volucer, one engine with one pre-attached thread per lane — it does
+**256,045 rps at 3.91 µs per request** across six lanes (71.9k at one, 125.6k at two, 236.7k at four).
+A `per_request` PHP request through this ABI costs about four microseconds. The interpreter was never
+the cost on the Volucer path either: 0.19 µs of user CPU per request.
 
 ### One contribution this module does make
 
 Arming the per-request deadline costs ~3%: 38.5k with `request_timeout_ms` against 39.1k without, at
 c=128. Arming it writes a process-global INI entry under a mutex — `zend_alter_ini_entry_chars`
 mutates the shared `ini_directives` hash, and two threads doing it concurrently corrupt it, measured
-as a `SIGSEGV` — plus a `zend_set_timeout`. Small, real, and not the 45% gap.
+as a `SIGSEGV` — plus a `zend_set_timeout`. Small and real.
+
+### What is left
+
+What remains on this path is one thread hand-off (the lane) and the answer being rendered into a CGI
+buffer and re-parsed by `volucer_fcgi::parse_response`, which is deliberate: the parser owns the "a
+bare `Location` means 302" rule. That round trip is now the next candidate, and it is no longer
+competing with a parked thread — but it should be measured rather than assumed, because this page
+has already been wrong once by assuming where the cost was.
+
+The remaining gap to ePHPm's 245,013 rps is a **mode**, not a transport: that number is ePHPm's
+worker mode, with a resident application per lane. This module has no worker mode yet. Compare
+`per_request` to `per_request` until it does.
 
 ### How to measure it without repeating the mistakes
 
 Each rule cost a wrong answer:
 
+- **Vary the front-end's thread count before blaming a backend.** If an arm's rate tracks
+  `[server] threads` while its own concurrency limit is fixed, it is parking a thread it should be
+  yielding. Four runs, one variable, no code.
+- **Compare only within one session.** The same ePHPm build answered 83k one day and 45k another.
+- **Name the binary explicitly.** A harness default is overridden by any exported variable.
 - **The generator must be a separate host.** A co-located `wrk` caps near 70k on a 12-thread box and
   every arm then reads the same number.
 - **Bind the server to the LAN address and probe it at the same address the generator uses.** A
@@ -651,8 +695,8 @@ Each rule cost a wrong answer:
 - **Keep an origin *behind* Volucer on loopback**, or you add a network round trip to the hop under
   test.
 
-The harness is at `E:\Sailantis\volucer-bench` on the development machine, outside this repository:
-it drives ePHPm, Volucer, the module and `wrk`, and ePHPm is a 150 MB binary.
+The harness is at `~/vbench` on the benchmark host and mirrored at `E:\Sailantis\volucer-bench` on
+the development machine, outside this repository: it drives ePHPm, Volucer, the module and `wrk`.
 
 ## Repository boundary
 
