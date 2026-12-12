@@ -696,6 +696,8 @@ Interleaved against ePHPm `per_request` on the same host, three rounds, same ses
 29.3k to 37.0k at c=32 is a 26% gain from configuration alone, and p99 at c=32 is 45% lower than
 ePHPm's. The remaining ~13% is per-request PHP work plus Volucer's dispatch — the profile now has the
 same shape as ePHPm's, which is the evidence that it is a difference in volume rather than a missing
+mechanism.
+
 ### Worker mode closes the gap, and it is a mode rather than a transport
 
 Everything above measures `per_request`: a complete PHP request lifecycle for every HTTP request, so
@@ -735,7 +737,6 @@ request 2 does not become request 3's status.
 What nothing can reset is the application's own state - that is what the mode exists to keep. An
 object that accumulates request data on a resident instance will leak it into the next request, which
 is why Volucer's `check` prints `per-request reset: no (application-scoped worker)`.
-mechanism.
 
 ### The module is fast; the numbers say so directly
 
