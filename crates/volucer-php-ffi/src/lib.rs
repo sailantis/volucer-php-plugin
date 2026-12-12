@@ -31,10 +31,10 @@
 use std::ffi::CString;
 use std::fmt;
 use std::marker::PhantomData;
-use std::os::raw::{c_char, c_int, c_long};
+use std::os::raw::{c_char, c_int, c_long, c_void};
 use std::path::Path;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Whether the C shim and a PHP engine are linked into this build.
 pub const LINKED: bool = cfg!(php_linked);
@@ -190,6 +190,11 @@ mod ffi {
         pub fn request_log(out_len: *mut usize) -> *const c_char;
         #[link_name = "vphp_request_had_fatal"]
         pub fn request_had_fatal() -> c_int;
+
+        #[link_name = "vphp_worker_run"]
+        pub fn worker_run(entrypoint: *const c_char, ops: *const super::RawWorkerOps) -> c_int;
+        #[link_name = "vphp_worker_supported"]
+        pub fn worker_supported() -> c_int;
     }
 }
 
@@ -246,6 +251,15 @@ mod stub {
         0
     }
     pub extern "C" fn request_had_fatal() -> c_int {
+        0
+    }
+    pub extern "C" fn worker_run(
+        _entrypoint: *const c_char,
+        _ops: *const super::RawWorkerOps,
+    ) -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn worker_supported() -> c_int {
         0
     }
 }
@@ -307,6 +321,32 @@ mod shim {
         response_status() -> c_int,
         response_header_count() -> usize,
         request_had_fatal() -> c_int,
+    }
+
+    /// Worker-mode entry points. Hand-written rather than added to the `forward!` list because the
+    /// stub crate cannot name `RawWorkerOps` through the macro's `$ty` matcher without importing it
+    /// twice, and two lines are clearer than a macro exception.
+    #[cfg(php_linked)]
+    pub fn worker_run(entrypoint: *const c_char, ops: *const super::RawWorkerOps) -> c_int {
+        // SAFETY: the caller promises both pointers are valid for the call; `run_worker` owns the
+        // ops table it passes here.
+        unsafe { super::ffi::worker_run(entrypoint, ops) }
+    }
+
+    #[cfg(not(php_linked))]
+    pub fn worker_run(entrypoint: *const c_char, ops: *const super::RawWorkerOps) -> c_int {
+        super::stub::worker_run(entrypoint, ops)
+    }
+
+    #[cfg(php_linked)]
+    pub fn worker_supported() -> c_int {
+        // SAFETY: no arguments, no state.
+        unsafe { super::ffi::worker_supported() }
+    }
+
+    #[cfg(not(php_linked))]
+    pub fn worker_supported() -> c_int {
+        super::stub::worker_supported()
     }
 
     /// The PHP version string, or the stub marker.
@@ -723,6 +763,621 @@ pub fn execute_attached(
 /// [`execute_attached`] repeatedly. Idempotent, and a no-op on a thread that never attached.
 pub fn detach_current_thread() {
     shim::thread_detach();
+}
+
+// ---------------------------------------------------------------------------
+// Worker mode
+// ---------------------------------------------------------------------------
+
+/// A borrowed name/value pair, mirroring `vm_pair` in the module header.
+///
+/// Public because a host reading a [`WorkerResponse`] receives these; the strings they point at are
+/// valid for the duration of the `send_response` call only.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkerPair {
+    /// The name. Not NUL-terminated; `name_len` is authoritative.
+    pub name: *const c_char,
+    /// The name's byte length.
+    pub name_len: usize,
+    /// The value. Not NUL-terminated; `value_len` is authoritative.
+    pub value: *const c_char,
+    /// The value's byte length.
+    pub value_len: usize,
+}
+
+impl WorkerPair {
+    /// The pair as text, or `("", "")` when either pointer is NULL.
+    ///
+    /// # Safety
+    ///
+    /// Both pointers must be valid for their lengths.
+    pub unsafe fn as_strs(&self) -> (&str, &str) {
+        // SAFETY: the caller promised the ranges.
+        unsafe {
+            (
+                ctext(self.name, self.name_len),
+                ctext(self.value, self.value_len),
+            )
+        }
+    }
+}
+
+/// One HTTP request handed to a resident worker lane.
+///
+/// Mirrors `vphp_worker_request` in the shim, field for field — including the two `WorkerPair`
+/// arrays rather than parallel key/value pointers. Every string is borrowed from the caller and must
+/// outlive the iteration: it has to stay alive until the matching [`WorkerOps::send_response`] has
+/// returned, because the accessors a PHP script calls read it while the script runs.
+/// One HTTP request a host hands to a resident worker lane.
+///
+/// # Owned, not borrowed
+///
+/// Unlike the per-request path's [`Request`], which lives for the duration of one call, a worker's
+/// request has to stay readable while the script runs and until `send_response` returns. So this owns its
+/// data: the strings and the body are `'static` here because the host builds them fresh per request, and
+/// [`run_worker`] moves them into storage that outlives both callbacks.
+///
+/// Build one with [`WorkerRequest::builder`].
+#[derive(Debug, Default, Clone)]
+pub struct WorkerRequest {
+    method: String,
+    uri: String,
+    path: String,
+    query: String,
+    content_type: Option<String>,
+    cookie: Option<String>,
+    body: Vec<u8>,
+    /// `$_SERVER` entries.
+    server: Vec<(String, String)>,
+    /// The request headers, separately from `server`.
+    headers: Vec<(String, String)>,
+}
+
+impl WorkerRequest {
+    /// Start building a request.
+    #[must_use]
+    pub fn builder() -> WorkerRequestBuilder {
+        WorkerRequestBuilder::default()
+    }
+
+    /// Replace the `$_SERVER` and header pairs wholesale.
+    ///
+    /// For a caller that already has both lists as owned data — the C ABI layer, which reads two pair arrays
+    /// off a struct rather than calling a builder method per entry. A caller building a request by hand has
+    /// [`WorkerRequestBuilder::server`] and [`WorkerRequestBuilder::header`], which cannot be given a
+    /// half-built list.
+    pub fn set_pairs(&mut self, server: Vec<(String, String)>, headers: Vec<(String, String)>) {
+        self.server = server;
+        self.headers = headers;
+    }
+}
+
+/// Build a [`WorkerRequest`] field by field.
+///
+/// Named methods rather than a positional constructor, for the reason the per-request builder exists: a
+/// URI and a path are both `&str`, and a positional call site is one silent swap away from routing on the
+/// wrong one.
+#[derive(Debug, Default)]
+pub struct WorkerRequestBuilder {
+    method: String,
+    uri: String,
+    path: String,
+    query: String,
+    content_type: Option<String>,
+    cookie: Option<String>,
+    body: Vec<u8>,
+    server: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+}
+
+impl WorkerRequestBuilder {
+    /// The HTTP method.
+    #[must_use]
+    pub fn method(mut self, method: &str) -> Self {
+        self.method = method.to_string();
+        self
+    }
+
+    /// The whole request target, path and query.
+    #[must_use]
+    pub fn uri(mut self, uri: &str) -> Self {
+        self.uri = uri.to_string();
+        self
+    }
+
+    /// The path, without a query string.
+    ///
+    /// Defaults to the URI up to its `?` when not set, because every caller that has a URI and forgets
+    /// this means exactly that, and a router matching on an empty path would be a silent 404 rather than a
+    /// compile error.
+    #[must_use]
+    pub fn path(mut self, path: &str) -> Self {
+        self.path = path.to_string();
+        self
+    }
+
+    /// The raw query string, without the leading `?`.
+    #[must_use]
+    pub fn query(mut self, query: &str) -> Self {
+        self.query = query.to_string();
+        self
+    }
+
+    /// `Content-Type`, or absent when there is no body to parse.
+    #[must_use]
+    pub fn content_type(mut self, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_string());
+        self
+    }
+
+    /// The raw `Cookie` header value.
+    #[must_use]
+    pub fn cookie(mut self, cookie: &str) -> Self {
+        self.cookie = Some(cookie.to_string());
+        self
+    }
+
+    /// The whole request body.
+    #[must_use]
+    pub fn body(mut self, body: &[u8]) -> Self {
+        self.body = body.to_vec();
+        self
+    }
+
+    /// One `$_SERVER`-style entry.
+    #[must_use]
+    pub fn server(mut self, name: &str, value: &str) -> Self {
+        self.server.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Every `$_SERVER`-style entry at once.
+    #[must_use]
+    pub fn server_pairs(mut self, server: &[(&str, &str)]) -> Self {
+        self.server.extend(
+            server
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        );
+        self
+    }
+
+    /// One request header.
+    #[must_use]
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Build the request.
+    #[must_use]
+    pub fn build(self) -> WorkerRequest {
+        // Derived rather than defaulted, so a URI-only caller still gets a path a router can match.
+        let path = if self.path.is_empty() {
+            self.uri.split('?').next().unwrap_or("").to_string()
+        } else {
+            self.path
+        };
+        let query = if self.query.is_empty() {
+            self.uri
+                .split_once('?')
+                .map(|(_, query)| query.to_string())
+                .unwrap_or_default()
+        } else {
+            self.query
+        };
+        WorkerRequest {
+            method: if self.method.is_empty() {
+                "GET".to_string()
+            } else {
+                self.method
+            },
+            uri: self.uri,
+            path,
+            query,
+            content_type: self.content_type,
+            cookie: self.cookie,
+            body: self.body,
+            server: self.server,
+            headers: self.headers,
+        }
+    }
+}
+
+/// One response a worker lane produced, borrowed for the duration of the callback.
+///
+/// Mirrors `vphp_worker_response`: a status, an array of header pairs in the order the script
+/// produced them, and the body.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkerResponse {
+    /// The HTTP status the script chose.
+    pub status: c_int,
+    /// The header pairs, in the order the script produced them.
+    pub headers: *const WorkerPair,
+    /// How many headers `headers` holds.
+    pub header_count: usize,
+    /// The body.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+}
+
+impl WorkerResponse {
+    /// The body as bytes. Empty when the script produced none.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        if self.body.is_null() || self.body_len == 0 {
+            return &[];
+        }
+        // SAFETY: the module promises a valid buffer of this length for the call.
+        unsafe { std::slice::from_raw_parts(self.body.cast::<u8>(), self.body_len) }
+    }
+
+    /// The headers, in the order the script produced them.
+    ///
+    /// Repeats are preserved rather than collapsed into a map, because two `Set-Cookie` headers are
+    /// a normal response and a map would silently keep one of them.
+    #[must_use]
+    pub fn headers(&self) -> Vec<(&str, &str)> {
+        if self.header_count == 0 || self.headers.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: the module promises an array of `header_count` pairs valid for the call.
+        let pairs = unsafe { std::slice::from_raw_parts(self.headers, self.header_count) };
+        pairs.iter().map(|pair| unsafe { pair.as_strs() }).collect()
+    }
+}
+
+/// Read a `(ptr, len)` string the module borrows for the duration of a callback.
+///
+/// # Safety
+///
+/// `ptr` must be valid for `len` bytes, or NULL with a zero length.
+unsafe fn ctext<'a>(ptr: *const c_char, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    // SAFETY: the caller promised the range.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes).unwrap_or("<not utf-8>")
+}
+
+/// The C form of a request: what crosses the ABI, pointing into an [`OwnedRequest`].
+///
+/// Never constructed by hand outside this module — [`OwnedRequest::view`] builds it — because a
+/// `RawWorkerRequest` whose pointers do not refer to something alive is a use-after-free the type system
+/// cannot catch.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct RawWorkerRequest {
+    method: *const c_char,
+    method_len: usize,
+    uri: *const c_char,
+    uri_len: usize,
+    path: *const c_char,
+    path_len: usize,
+    query: *const c_char,
+    query_len: usize,
+    content_type: *const c_char,
+    content_type_len: usize,
+    cookie: *const c_char,
+    cookie_len: usize,
+    body: *const c_char,
+    body_len: usize,
+    server: *const WorkerPair,
+    server_count: usize,
+    headers: *const WorkerPair,
+    header_count: usize,
+}
+
+/// The callbacks a host publishes for one worker lane.
+///
+/// # Why this is a trait rather than a pair of `extern "C"` functions the caller writes
+///
+/// A host written in Rust would otherwise have to write two `extern "C"` functions, keep its own state
+/// alive behind an `Arc` cast to `void *`, and keep a request's backing strings alive across two
+/// separate calls with PHP running in between. The trampolines below do all three, once and correctly.
+///
+/// # The lifetime rule, made a type
+///
+/// The ABI says a request's strings must stay valid until that request's `send_response` returns. A
+/// worker therefore cannot hand out borrowed pointers the way the per-request path can: the request it
+/// passes to PHP has to own its data for the whole iteration.
+///
+/// So [`take_request`](WorkerOps::take_request) returns a [`WorkerRequest`] built from **owned**
+/// data, and this crate moves it into a slot that lives until the matching [`send_response`]. A host
+/// that forgets to keep something alive cannot: there is nothing borrowed to forget.
+///
+/// # Contract
+///
+/// - Neither method may unwind. A panic crossing into C is undefined behaviour, so the trampolines
+///   catch one: a panicking `take_request` is reported as a host failure (`-1`, ending the lane) and a
+///   panicking `send_response` drops that response.
+/// - `take_request` blocks. It is called from inside PHP on a plain OS thread with no async runtime in
+///   scope, and that is where an idle lane waits.
+/// - Returning `None` ends the lane's loop. That is a drain, a recycle, or shutdown — the host decides,
+///   because only it knows why it stopped handing out work.
+/// - `send_response` is called at most once per request.
+pub trait WorkerOps: Send + Sync {
+    /// Block until the next request is routed to this lane, or `None` to end the loop.
+    fn take_request(&self) -> Option<WorkerRequest>;
+
+    /// Deliver one response.
+    ///
+    /// `response` borrows data this crate owns for the duration of the call only, so a host that needs
+    /// the body past this point must copy it.
+    fn send_response(&self, response: &WorkerResponse);
+}
+
+/// One request's owned backing storage, plus the [`AbiWorkerRequest`] that points into it.
+///
+/// # Why this is a struct rather than a `WorkerRequest`
+///
+/// A [`WorkerRequest`] is the *ABI* shape: raw pointers and lengths. What a host actually returns from
+/// `take_request` is *data*, and someone has to keep it alive. This is that someone. It is built once
+/// per request and dropped when the answer has been delivered, which is exactly the ABI's lifetime.
+struct OwnedRequest {
+    method: std::ffi::CString,
+    uri: std::ffi::CString,
+    path: std::ffi::CString,
+    query: std::ffi::CString,
+    content_type: Option<std::ffi::CString>,
+    cookie: Option<std::ffi::CString>,
+    body: Vec<u8>,
+    /// The strings the pair arrays point at. Never read directly — their addresses are the point, and
+    /// dropping them would invalidate every pointer in [`OwnedRequest::server`].
+    #[allow(dead_code)]
+    server_strings: Vec<(std::ffi::CString, std::ffi::CString)>,
+    #[allow(dead_code)]
+    header_strings: Vec<(std::ffi::CString, std::ffi::CString)>,
+    server: Vec<WorkerPair>,
+    headers: Vec<WorkerPair>,
+}
+
+impl OwnedRequest {
+    /// Take ownership of a request's fields and build the ABI view over them.
+    ///
+    /// # Errors
+    ///
+    /// The field name, when it contains a NUL and therefore cannot cross a C string.
+    fn new(request: WorkerRequest) -> Result<Self, String> {
+        let to_c = |field: &str, value: &[u8]| {
+            std::ffi::CString::new(value)
+                .map_err(|_| format!("the request's {field} contains a NUL"))
+        };
+
+        let pairs = |pairs: &[(String, String)]| -> Result<Vec<(std::ffi::CString, std::ffi::CString)>, String> {
+            pairs
+                .iter()
+                .map(|(name, value)| {
+                    Ok((
+                        to_c("pair name", name.as_bytes())?,
+                        to_c("pair value", value.as_bytes())?,
+                    ))
+                })
+                .collect()
+        };
+
+        let method = to_c("method", request.method.as_bytes())?;
+        let uri = to_c("uri", request.uri.as_bytes())?;
+        let path = to_c("path", request.path.as_bytes())?;
+        let query = to_c("query", request.query.as_bytes())?;
+        let content_type = request
+            .content_type
+            .as_deref()
+            .map(|value| to_c("content_type", value.as_bytes()))
+            .transpose()?;
+        let cookie = request
+            .cookie
+            .as_deref()
+            .map(|value| to_c("cookie", value.as_bytes()))
+            .transpose()?;
+
+        let server_strings = pairs(&request.server)?;
+        let header_strings = pairs(&request.headers)?;
+
+        // Built from the vectors above and never rebuilt, so the pointers stay valid for as long as this
+        // struct lives — which is the whole contract.
+        let to_abi = |strings: &[(std::ffi::CString, std::ffi::CString)]| -> Vec<WorkerPair> {
+            strings
+                .iter()
+                .map(|(name, value)| WorkerPair {
+                    name: name.as_ptr(),
+                    name_len: name.as_bytes().len(),
+                    value: value.as_ptr(),
+                    value_len: value.as_bytes().len(),
+                })
+                .collect()
+        };
+        let server = to_abi(&server_strings);
+        let headers = to_abi(&header_strings);
+
+        Ok(Self {
+            method,
+            uri,
+            path,
+            query,
+            content_type,
+            cookie,
+            body: request.body.to_vec(),
+            server_strings,
+            header_strings,
+            server,
+            headers,
+        })
+    }
+
+    /// The borrowed view the module reads.
+    fn view(&self) -> RawWorkerRequest {
+        RawWorkerRequest {
+            method: self.method.as_ptr(),
+            method_len: self.method.as_bytes().len(),
+            uri: self.uri.as_ptr(),
+            uri_len: self.uri.as_bytes().len(),
+            path: self.path.as_ptr(),
+            path_len: self.path.as_bytes().len(),
+            query: self.query.as_ptr(),
+            query_len: self.query.as_bytes().len(),
+            content_type: self
+                .content_type
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr()),
+            content_type_len: self.content_type.as_ref().map_or(0, |v| v.as_bytes().len()),
+            cookie: self
+                .cookie
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr()),
+            cookie_len: self.cookie.as_ref().map_or(0, |v| v.as_bytes().len()),
+            body: if self.body.is_empty() {
+                std::ptr::null()
+            } else {
+                self.body.as_ptr().cast()
+            },
+            body_len: self.body.len(),
+            server: self.server.as_ptr(),
+            server_count: self.server.len(),
+            headers: self.headers.as_ptr(),
+            header_count: self.headers.len(),
+        }
+    }
+}
+
+/// The `void *` a lane's callbacks receive: the host's ops and the storage of the request in flight.
+///
+/// A `&dyn WorkerOps` plus a `Mutex<Option<OwnedRequest>>`. The mutex is what makes the two callbacks
+/// compose: `take_request` stores, `send_response` reads and clears. Both run on the same thread, so
+/// there is no contention — it exists to make the hand-off between two separate `extern "C"` calls
+/// expressible at all.
+struct OpsContext<'a> {
+    ops: &'a dyn WorkerOps,
+    in_flight: Mutex<Option<OwnedRequest>>,
+}
+
+/// One host callback, kept out of C's way.
+///
+/// A panic must not cross into C: that is undefined behaviour, and a PHP thread unwinding through Rust
+/// frames is a crash the host cannot diagnose.
+unsafe extern "C" fn worker_trampoline_take(
+    out: *mut RawWorkerRequest,
+    context: *mut c_void,
+) -> c_int {
+    if out.is_null() || context.is_null() {
+        return -1;
+    }
+    // SAFETY: `context` is the `OpsContext` that `run_worker` created and has kept alive for the whole
+    // call; `out` is a writable request the shim zeroed.
+    let context = unsafe { &*(context as *const OpsContext<'_>) };
+    let taken =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.ops.take_request()));
+    let panicked = taken.is_err();
+    let Some(request) = taken.ok().flatten() else {
+        // A `None` is a drain; a panic is a host fault. They are reported differently so a lane's end is
+        // not mistaken for a deliberate shutdown.
+        return if panicked { -1 } else { 0 };
+    };
+
+    let owned = match OwnedRequest::new(request) {
+        Ok(owned) => owned,
+        Err(reason) => {
+            // The request cannot cross the ABI at all — a NUL in a field. Reported as a host failure,
+            // which ends the lane: continuing would answer the *next* request with this one's data.
+            let _ = reason;
+            return -1;
+        }
+    };
+    let view = owned.view();
+    *lock_ctx(&context.in_flight) = Some(owned);
+
+    // SAFETY: `out` is non-NULL and writable, and `view`'s pointers refer to `owned`, which is now in the
+    // context and lives until the matching `send_response`.
+    unsafe { out.write(view) };
+    1
+}
+
+unsafe extern "C" fn worker_trampoline_send(response: *const WorkerResponse, context: *mut c_void) {
+    if response.is_null() || context.is_null() {
+        return;
+    }
+    // SAFETY: as above; `response` is valid for this call.
+    let context = unsafe { &*(context as *const OpsContext<'_>) };
+    let response = unsafe { &*response };
+    // A panicking `send_response` has already lost the response; letting it cross into C would also lose
+    // the process.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        context.ops.send_response(response)
+    }));
+    // The request's storage is released only now, because the ABI says the module may keep reading it
+    // until this callback returns.
+    *lock_ctx(&context.in_flight) = None;
+}
+
+/// Lock, treating a poisoned mutex as usable.
+///
+/// A panic inside a callback leaves the lock poisoned. Refusing every later request because one panicked
+/// would turn a single failure into a dead lane, and the state behind this lock is a single `Option` with
+/// nothing half-updatable in it.
+fn lock_ctx<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The C form of a [`WorkerOps`] implementation.
+#[repr(C)]
+struct RawWorkerOps {
+    take_request: Option<unsafe extern "C" fn(*mut RawWorkerRequest, *mut c_void) -> c_int>,
+    send_response: Option<unsafe extern "C" fn(*const WorkerResponse, *mut c_void)>,
+    context: *mut c_void,
+}
+
+/// Whether this build can run worker lanes at all.
+#[must_use]
+pub fn worker_supported() -> bool {
+    shim::worker_supported() != 0
+}
+
+/// Boot `entrypoint` once inside a resident PHP request and serve requests on this thread.
+///
+/// Blocks for the whole life of the lane. Attach the thread first ([`Handle::attach`] or
+/// [`Engine::attach`]), and detach it afterwards as usual.
+///
+/// # Errors
+///
+/// [`Error::NoEngine`] when nothing started, [`Error::NotAttached`] when this thread never attached,
+/// and [`Error::Startup`] when PHP could not start the resident request or the entrypoint could not
+/// be compiled — in which case no request was served and the lane may be retried.
+///
+/// A clean loop end **and** a script that left `exit()` or a bailout behind both return `Ok`; the
+/// [`Outcome`] says which. That matches this crate's per-request API, where the outcome is data and
+/// only a `VM_ERR_*` is an error.
+pub fn run_worker(entrypoint: impl AsRef<Path>, ops: &dyn WorkerOps) -> Result<Outcome, Error> {
+    let entrypoint = to_cstring(entrypoint.as_ref().as_os_str(), "worker entrypoint")?;
+    let context = OpsContext {
+        ops,
+        in_flight: Mutex::new(None),
+    };
+    let raw = RawWorkerOps {
+        take_request: Some(worker_trampoline_take),
+        send_response: Some(worker_trampoline_send),
+        // The address of the borrow, valid for the whole call because `context` is a local that
+        // outlives it. Never dereferenced after `run_worker` returns.
+        context: (&context as *const OpsContext<'_>)
+            .cast_mut()
+            .cast::<c_void>(),
+    };
+
+    // SAFETY: `entrypoint` is a live C string and `raw` is a fully populated ops table whose
+    // `context` outlives the call, which is the ABI's requirement. The `unsafe` is inside the shim
+    // wrapper, which is where the one `unsafe` block for this entry point lives.
+    let code = shim::worker_run(entrypoint.as_ptr(), &raw);
+    match code {
+        rc::NO_ENGINE => Err(Error::NoEngine),
+        rc::NOT_ATTACHED => Err(Error::NotAttached),
+        rc::STARTUP_FAILED => Err(Error::Startup(shim::last_error())),
+        other => Ok(outcome_from(other)),
+    }
 }
 
 // ---------------------------------------------------------------------------

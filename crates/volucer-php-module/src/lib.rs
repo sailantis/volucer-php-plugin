@@ -30,7 +30,7 @@
 //! error page PHP produced.
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_long, CStr, CString};
+use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::mem::ManuallyDrop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -39,11 +39,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use volucer_php_ffi::{
-    detach_current_thread, execute_attached, Engine, Handle, Outcome, Request, Response,
+    detach_current_thread, execute_attached, run_worker, worker_supported, Engine, Handle, Outcome,
+    Request, Response, WorkerOps, WorkerRequest, WorkerResponse,
 };
 
 /// The ABI this module implements. Mirrors `VM_ABI_VERSION` in the header.
 pub const ABI_VERSION: c_int = 1;
+
+/// The `VM_CAP_*` bits. Mirrors the header.
+pub mod cap {
+    /// `vm_worker_run` is exported and this engine can keep one request alive across many.
+    pub const WORKER: u32 = 1;
+}
 
 /// The `VM_OK`/`VM_ERR_*` and `VM_OUTCOME_*` values.
 ///
@@ -168,6 +175,75 @@ pub struct VmConfig {
     pub ini: *const c_char,
     pub ini_len: usize,
     pub log: Option<extern "C" fn(*const c_char, usize)>,
+}
+
+// ---------------------------------------------------------------------------
+// Worker mode, as the header declares it
+// ---------------------------------------------------------------------------
+
+// The request and response structs are the FFI crate's own `#[repr(C)]` types re-exported rather
+// than redeclared. Two declarations of one layout is how a field silently gains an offset: the
+// module would convert between them, both would compile, and the only symptom would be a worker
+// reading its method out of its cookie. See `tests/abi.rs` for the size and offset assertions that
+// pin this against the header.
+pub use volucer_php_ffi::WorkerPair;
+
+/// The C request the host fills, declared here because it is this module's own boundary type.
+///
+/// Deliberately a separate declaration from the FFI crate's `WorkerRequest`: that one is the *owned* form
+/// a Rust host returns from `take_request`, while this is the raw pointer form that crosses the C ABI.
+/// The conversion happens once, in [`into_worker_request`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VmWorkerRequest {
+    method: *const c_char,
+    method_len: usize,
+    uri: *const c_char,
+    uri_len: usize,
+    path: *const c_char,
+    path_len: usize,
+    query: *const c_char,
+    query_len: usize,
+    content_type: *const c_char,
+    content_type_len: usize,
+    cookie: *const c_char,
+    cookie_len: usize,
+    body: *const c_char,
+    body_len: usize,
+    server: *const WorkerPair,
+    server_count: usize,
+    headers: *const WorkerPair,
+    header_count: usize,
+}
+
+/// One response a resident worker lane produced, mirroring `vm_worker_response`.
+///
+/// The host fills this and the module reads it during the callback, so every pointer only has to live for
+/// that call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VmWorkerResponse {
+    /// The HTTP status. Zero or negative means the script set none and the host chooses.
+    pub status: c_int,
+    /// The header pairs, in the order the script produced them.
+    pub headers: *const WorkerPair,
+    /// How many headers `headers` holds.
+    pub header_count: usize,
+    /// The body.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+}
+
+/// The callbacks a host publishes for one lane.
+#[repr(C)]
+pub struct VmWorkerOps {
+    /// Block for the next request. `1` and a filled `out`, `0` to end the lane, `< 0` on failure.
+    pub take_request: Option<unsafe extern "C" fn(*mut VmWorkerRequest, *mut c_void) -> c_int>,
+    /// Deliver one response.
+    pub send_response: Option<unsafe extern "C" fn(*const VmWorkerResponse, *mut c_void)>,
+    /// Passed back to both unchanged.
+    pub context: *mut c_void,
 }
 
 /// What the module is.
@@ -568,6 +644,214 @@ pub extern "C" fn vm_last_error() -> *const c_char {
         Some(message) => message.as_ptr(),
         None => EMPTY.as_ptr().cast(),
     })
+}
+
+/// Which optional entry points this build exports. Mirrors `VM_CAP_*`.
+///
+/// Deliberately a separate call rather than a field in [`VmIdentity`]: a host resolves it lazily, so
+/// a module built before an optional entry point existed keeps loading, and the ABI version stays
+/// where it is.
+#[no_mangle]
+pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
+    if worker_supported() {
+        cap::WORKER
+    } else {
+        0
+    }
+}
+
+/// Boot `entrypoint` once inside a resident PHP request and serve requests on this thread.
+///
+/// # Safety
+///
+/// `entrypoint` must be a NUL-terminated path, and `ops` must point to a table whose `context`
+/// outlives this call and whose callbacks obey the header's rules (no unwinding, no re-entry).
+#[no_mangle]
+pub unsafe extern "C" fn vm_worker_run(
+    entrypoint: *const c_char,
+    ops: *const VmWorkerOps,
+) -> c_int {
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+        worker_run_inner(entrypoint, ops)
+    }));
+    result.unwrap_or_else(|payload| fail(rc::ERR_PANIC, &panic_message(&payload)))
+}
+
+/// # Safety
+///
+/// As [`vm_worker_run`].
+unsafe fn worker_run_inner(entrypoint: *const c_char, ops: *const VmWorkerOps) -> c_int {
+    if !linked() {
+        return fail(rc::ERR_NO_ENGINE, "this module has no PHP engine linked");
+    }
+    if !RUNNING.load(Ordering::Acquire) {
+        return fail(rc::ERR_NOT_STARTED, "no PHP engine is running");
+    }
+    if entrypoint.is_null() || ops.is_null() {
+        return fail(
+            rc::ERR_BAD_ARGUMENT,
+            "vm_worker_run: `entrypoint` and `ops` are both required",
+        );
+    }
+
+    // SAFETY: the caller promised both pointers are valid for the call.
+    let path = unsafe { CStr::from_ptr(entrypoint) }
+        .to_string_lossy()
+        .into_owned();
+    if path.is_empty() {
+        return fail(
+            rc::ERR_BAD_ARGUMENT,
+            "vm_worker_run: `entrypoint` was empty",
+        );
+    }
+    // SAFETY: as above.
+    let ops = unsafe { &*ops };
+
+    // The C ops table is a per-lane value that has to be reachable from the callbacks. It is boxed
+    // so its address is stable, and the box is dropped only after `run_worker` returns — that is
+    // what makes the `context` pointer sound for the whole call.
+    let bridge = Box::new(WorkerBridge {
+        take_request: ops.take_request,
+        send_response: ops.send_response,
+        context: ops.context,
+    });
+
+    match run_worker(&path, bridge.as_ref()) {
+        Ok(outcome) => outcome_code(outcome),
+        Err(volucer_php_ffi::Error::NoEngine) => {
+            fail(rc::ERR_NO_ENGINE, "this module has no PHP engine linked")
+        }
+        Err(volucer_php_ffi::Error::NotAttached) => fail(
+            rc::ERR_NOT_ATTACHED,
+            "this thread is not attached to the PHP engine",
+        ),
+        Err(volucer_php_ffi::Error::Startup(reason)) => fail(rc::ERR_START_FAILED, &reason),
+        Err(err) => fail(rc::ERR_START_FAILED, &err.to_string()),
+    }
+}
+
+/// The host's two callbacks, adapted from the C table to [`WorkerOps`].
+///
+/// This exists because [`volucer_php_ffi::run_worker`] takes a Rust trait, while the module's own
+/// boundary is a C table. Both directions end up as trampolines, and keeping them here means the
+/// Rust-facing side never has to know about `void *`.
+struct WorkerBridge {
+    take_request: Option<unsafe extern "C" fn(*mut VmWorkerRequest, *mut c_void) -> c_int>,
+    send_response: Option<unsafe extern "C" fn(*const VmWorkerResponse, *mut c_void)>,
+    context: *mut c_void,
+}
+
+// SAFETY: the C callbacks are the host's, and the host guarantees they may be called from the lane
+// thread that runs this worker. `context` is a `void *` the host owns; moving the bridge between
+// threads does not move what it points at.
+unsafe impl Send for WorkerBridge {}
+unsafe impl Sync for WorkerBridge {}
+
+impl WorkerOps for WorkerBridge {
+    fn take_request(&self) -> Option<WorkerRequest> {
+        let take = self.take_request?;
+        let mut raw = std::mem::MaybeUninit::<VmWorkerRequest>::zeroed();
+        // SAFETY: the table was validated non-NULL by the caller, `raw` is writable, and the host's
+        // contract is that it fills `raw` and returns 1/0/negative.
+        let taken = unsafe { take(raw.as_mut_ptr(), self.context) };
+        match taken {
+            1 => {
+                // SAFETY: the host said it filled the struct.
+                let raw = unsafe { raw.assume_init() };
+                // SAFETY: every pointer was published by the host for this iteration, which the ABI
+                // requires to outlive `send_response`.
+                Some(unsafe { into_worker_request(&raw) })
+            }
+            // `0` is a graceful stop, and a negative value is a host failure. Both end the lane —
+            // the difference is reported by the shim, which records the reason — because there is
+            // no request to hand a script either way.
+            _ => None,
+        }
+    }
+
+    fn send_response(&self, response: &WorkerResponse) {
+        let Some(send) = self.send_response else {
+            return;
+        };
+        // The C form is the same `#[repr(C)]` layout the FFI crate's `WorkerResponse` describes, so
+        // the pointers are reinterpreted rather than the headers rebuilt: both sides are views of one
+        // struct, and a rebuild would allocate once per response to no purpose.
+        let raw = VmWorkerResponse {
+            status: response.status,
+            headers: response.headers.cast(),
+            header_count: response.header_count,
+            body: response.body,
+            body_len: response.body_len,
+        };
+        // SAFETY: `raw` points into `response`, which is alive for this whole callback.
+        unsafe { send(&raw, self.context) };
+    }
+}
+
+/// Read a host-filled C request into the owned form the FFI crate's trampolines hand to PHP.
+///
+/// # Safety
+///
+/// Every pointer in `raw` must be valid for the iteration it belongs to.
+unsafe fn into_worker_request(raw: &VmWorkerRequest) -> WorkerRequest {
+    // SAFETY: each pointer is valid for its stated length, per the caller's promise.
+    let text = |ptr: *const c_char, len: usize| -> &str {
+        if ptr.is_null() || len == 0 {
+            return "";
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        std::str::from_utf8(bytes).unwrap_or("")
+    };
+    // SAFETY: as above; the pair arrays are valid for their counts.
+    let pairs = |ptr: *const WorkerPair, count: usize| -> Vec<(String, String)> {
+        if ptr.is_null() || count == 0 {
+            return Vec::new();
+        }
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+            .iter()
+            .map(|pair| {
+                let (name, value) = unsafe { pair.as_strs() };
+                (name.to_string(), value.to_string())
+            })
+            .collect()
+    };
+
+    let mut builder = WorkerRequest::builder()
+        .method(text(raw.method, raw.method_len))
+        .uri(text(raw.uri, raw.uri_len))
+        .path(text(raw.path, raw.path_len))
+        .query(text(raw.query, raw.query_len))
+        .body(unsafe {
+            if raw.body.is_null() || raw.body_len == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(raw.body.cast::<u8>(), raw.body_len)
+            }
+        });
+    if !raw.content_type.is_null() {
+        builder = builder.content_type(text(raw.content_type, raw.content_type_len));
+    }
+    if !raw.cookie.is_null() {
+        builder = builder.cookie(text(raw.cookie, raw.cookie_len));
+    }
+    let mut request = builder.build();
+    // Assigned rather than added one at a time through the builder, because the C ABI layer reads two whole
+    // pair arrays off a struct.
+    request.set_pairs(
+        pairs(raw.server, raw.server_count),
+        pairs(raw.headers, raw.header_count),
+    );
+    request
+}
+
+/// An [`Outcome`] as the `VM_OUTCOME_*` the header declares.
+fn outcome_code(outcome: Outcome) -> c_int {
+    match outcome {
+        Outcome::Ok => rc::OUTCOME_OK,
+        Outcome::Exit => rc::OUTCOME_EXIT,
+        Outcome::Bailout => rc::OUTCOME_BAILOUT,
+        Outcome::Timeout => rc::OUTCOME_TIMEOUT,
+    }
 }
 
 fn zeroed_response() -> VmResponse {

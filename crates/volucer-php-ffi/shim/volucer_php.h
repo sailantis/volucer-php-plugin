@@ -191,6 +191,70 @@ VPHP_API int vphp_request_finish(void);
 VPHP_API int vphp_execute(const char *filename, const vphp_request_info *info);
 
 /* -------------------------------------------------------------------------
+ * Worker mode
+ *
+ * One PHP request, many HTTP requests. See volucer_php_module.h for the
+ * contract the host sees; this section is the shim's half of it.
+ * ------------------------------------------------------------------------- */
+
+/* One HTTP request the host is handing to a resident worker lane. Mirrors
+ * vm_worker_request in volucer_php_module.h, field for field — a name/value pair
+ * with explicit lengths, and two arrays of them. */
+typedef struct {
+    const char *name;
+    size_t name_len;
+    const char *value;
+    size_t value_len;
+} vphp_pair;
+
+typedef struct {
+    const char *method;
+    size_t method_len;
+    const char *uri;
+    size_t uri_len;
+    const char *path;
+    size_t path_len;
+    const char *query;
+    size_t query_len;
+    const char *content_type;
+    size_t content_type_len;
+    const char *cookie;
+    size_t cookie_len;
+    const char *body;
+    size_t body_len;
+    const vphp_pair *server;
+    size_t server_count;
+    const vphp_pair *headers;
+    size_t header_count;
+} vphp_worker_request;
+
+/* One response a worker lane produced. `headers` is an array of pairs, in the
+ * order the script produced them, with repeats preserved: two Set-Cookie headers
+ * are a normal response and a map would keep one. */
+typedef struct {
+    int status;
+    const vphp_pair *headers;
+    size_t header_count;
+    const char *body;
+    size_t body_len;
+} vphp_worker_response;
+
+/* The host's side of the exchange. Both callbacks are required. */
+typedef struct {
+    int (*take_request)(vphp_worker_request *out, void *context);
+    void (*send_response)(const vphp_worker_response *response, void *context);
+    void *context;
+} vphp_worker_ops;
+
+/* Boot `entrypoint` once inside a resident request and run this lane's loop.
+ *
+ * Blocks until the script's while-loop ends. Returns a vphp_outcome. */
+VPHP_API int vphp_worker_run(const char *entrypoint, const vphp_worker_ops *ops);
+
+/* Whether vphp_worker_run() can be used in this build. */
+VPHP_API int vphp_worker_supported(void);
+
+/* -------------------------------------------------------------------------
  * Response capture
  *
  * Everything below is valid from the moment vphp_request_execute() returns

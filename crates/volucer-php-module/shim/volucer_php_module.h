@@ -94,6 +94,21 @@ enum {
     VM_ERR_NO_ENGINE = -8
 };
 
+/* What this module can do beyond the required per-request path, reported by
+ * vm_capabilities().
+ *
+ * The per-request path is not a capability: every module must serve
+ * vm_execute(). These describe optional entry points, which is why the symbols
+ * are optional too — a host resolves vm_worker_run lazily and refuses a worker
+ * backend only when it is actually asked to run one. That is what lets this
+ * header grow without moving VM_ABI_VERSION, and lets an older module keep
+ * loading. */
+enum {
+    /* `vm_worker_run` is exported, and this engine can keep one PHP request
+     * alive across many HTTP requests. */
+    VM_CAP_WORKER = 1
+};
+
 /* How one request ended, reported in vm_response.outcome.
  *
  * These are distinct from the return codes above: a request that called exit()
@@ -299,6 +314,175 @@ VM_API void vm_response_free(vm_response *response);
  * or "" when there is nothing to report. The pointer stays valid until the next
  * failing call on the same thread. */
 VM_API const char *vm_last_error(void);
+
+/* -------------------------------------------------------------------------
+ * Worker mode (optional)
+ * -------------------------------------------------------------------------
+ *
+ * Per-request mode re-enters PHP's request lifecycle for every HTTP request:
+ * php_request_startup(), the script, php_request_shutdown(). That is honest and
+ * it is what vm_execute() does — but it also means the application's bootstrap
+ * (autoload, framework kernel, container) runs once per request. For a PHP
+ * application that is most of the cost.
+ *
+ * Worker mode inverts control. The ENTRYPOINT SCRIPT stays resident inside ONE
+ * PHP request for the life of the process, and loops:
+ *
+ *     <?php
+ *     $kernel = new App\Kernel();        // boot once
+ *     while (($request = \Volucer\Worker\take_request()) !== null) {
+ *         $response = $kernel->handle($request);
+ *         \Volucer\Worker\send_response(
+ *             $response->status,
+ *             $response->headers,
+ *             $response->body,
+ *         );
+ *     }
+ *
+ * Everything above the loop runs once per lane instead of once per request.
+ * The per-request cost is the two function calls and whatever the application
+ * itself does.
+ *
+ * # What the host provides, and what the module provides
+ *
+ * The module owns PHP: the engine lifecycle, the resident request, the native
+ * functions registered at module startup, and the per-iteration reset of the
+ * SAPI state that php_request_shutdown() would otherwise have cleared.
+ *
+ * The host owns requests: where the next one comes from, and where the answer
+ * goes. That is what vm_worker_ops is for — a table of callbacks the host fills
+ * in before calling vm_worker_run(), which the module's take_request() and
+ * send_response() invoke. The direction is deliberately this way round: the
+ * module cannot know the host's queue, and a host can only ever be the callee of
+ * a function it published.
+ *
+ * # Lifetime rules
+ *
+ *   - Every pointer in vm_worker_request is borrowed from the host and is only
+ *     valid for the duration of the take_request call that produced it, EXCEPT
+ *     the pointers the module must keep: the ones reachable through the values a
+ *     script may stash. In practice: the host must keep its storage alive until
+ *     the matching send_response for that request has returned. Both ePHPm and
+ *     the Volucer lane pool already do exactly that for a different reason.
+ *   - send_response is called at most once per request. A script that exits or
+ *     bails out without calling it leaves the host to synthesize an answer, as
+ *     it must for any worker protocol.
+ *   - Neither callback may unwind, and neither may call back into this ABI.
+ *
+ * # Failure behaviour
+ *
+ * The resident request is never torn down between iterations, so a bailout
+ * inside it is not something that can be caught and continued: the executor's
+ * state is already suspect. vm_worker_run returns VM_OUTCOME_BAILOUT (or
+ * VM_OUTCOME_TIMEOUT) and the lane is discarded and replaced. The host must not
+ * call vm_worker_run again on that thread.
+ */
+
+/* One HTTP request, borrowed by the module from the host's take_request
+ * callback and handed to the script as a \Volucer\Worker\Envelope.
+ *
+ * The field set matches vm_request's on purpose, so a host marshals a request
+ * one way for both modes. `script` is absent: a worker's script is fixed at
+ * vm_worker_run time, which is the whole point of the mode. */
+typedef struct {
+    const char *method;
+    size_t method_len;
+    const char *uri;
+    size_t uri_len;
+    /* The path, without the query string. */
+    const char *path;
+    size_t path_len;
+    /* Without the leading '?'. NULL or empty means no query string. */
+    const char *query;
+    size_t query_len;
+    const char *content_type;
+    size_t content_type_len;
+    const char *cookie;
+    size_t cookie_len;
+    const char *body;
+    size_t body_len;
+    /* $_SERVER entries: the CGI variables plus the HTTP_* ones. */
+    const vm_pair *server;
+    size_t server_count;
+    /* The request headers, separately from `server`. Present because a worker
+     * adapter wants the headers as headers — building them back out of the
+     * HTTP_* entries is a lossy round trip. May be NULL when header_count is 0. */
+    const vm_pair *headers;
+    size_t header_count;
+} vm_worker_request;
+
+/* The answer to one vm_worker_request.
+ *
+ * Same ownership rule as vm_response: the host fills the struct, the module
+ * reads it during the call, and the module frees nothing. Built by the host on
+ * its own stack and handed to vm_worker_run's ops. */
+typedef struct {
+    /* The HTTP status. Values <= 0 mean "the script set none", and the host
+     * chooses (200, or 302 when a Location is present). */
+    int status;
+    const vm_header *headers;
+    size_t header_count;
+    const char *body;
+    size_t body_len;
+} vm_worker_response;
+
+/* The callbacks a host publishes for one lane. Filled in before vm_worker_run
+ * and not modified while it runs; the module keeps no copy beyond the call.
+ *
+ * Both are required. A host with a NULL for either is refused by
+ * vm_worker_run rather than serving requests whose answers go nowhere. */
+typedef struct {
+    /* Block until the next request is routed to this lane.
+     *
+     * Returns 1 and fills `out` when a request is available, 0 when the lane
+     * should end its loop (graceful drain, recycle, or shutdown), or a negative
+     * VM_ERR_* value on failure.
+     *
+     * `out` is zeroed by the module before the call. Every pointer it writes
+     * must stay valid until this lane's matching send_response has returned.
+     *
+     * The module calls this from a plain OS thread, inside PHP, with no async
+     * runtime in scope: blocking is the expected behaviour, and it is where an
+     * idle lane waits. */
+    int (*take_request)(vm_worker_request *out, void *context);
+
+    /* Deliver one response.
+     *
+     * Called at most once per request. `response` is only valid for the
+     * duration of the call; a host that needs the body copies it. */
+    void (*send_response)(const vm_worker_response *response, void *context);
+
+    /* Passed back to both callbacks unchanged. */
+    void *context;
+} vm_worker_ops;
+
+/* Report which optional capabilities this module has. Additive: an older
+ * host that does not call this keeps working, and a module built without
+ * worker support simply omits VM_CAP_WORKER.
+ *
+ * Returns a bitmask of VM_CAP_* values, or 0 for a module with no optional
+ * entry points. */
+VM_API unsigned vm_capabilities(void);
+
+/* Boot the entrypoint script once and run this lane's request loop.
+ *
+ * Blocks for the whole life of the lane: the script's while-loop is what hands
+ * control back, so this returns only when the loop ended (take_request returned
+ * 0), the script exited, or it bailed out.
+ *
+ * `entrypoint` is an absolute path. `ops` must be non-NULL and must outlive the
+ * call. The calling thread must already have called vm_thread_attach().
+ *
+ * Returns VM_OK when the script's own loop ended cleanly, or one of the
+ * VM_OUTCOME_* values describing how it ended otherwise — which is also its
+ * return value in the success case rather than an error code, matching
+ * vm_execute()'s convention. A VM_ERR_* value means no request was ever served
+ * and the lane must not be retried on this thread.
+ *
+ * After a VM_OUTCOME_BAILOUT or VM_OUTCOME_TIMEOUT return, this lane is
+ * finished: the resident request cannot be torn down safely, so the host must
+ * detach the thread and let it exit. */
+VM_API int vm_worker_run(const char *entrypoint, const vm_worker_ops *ops);
 
 #ifdef __cplusplus
 }

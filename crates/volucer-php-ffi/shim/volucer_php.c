@@ -644,6 +644,11 @@ VPHP_API int vphp_module_api(void) {
  */
 static int engine_start_locked(void);
 
+/* Defined in the worker-mode section at the end of this file. Declared here
+ * because `php_module_startup()` needs it, and passing it as `additional_module`
+ * is what gives the worker surface's MINIT its required module context. */
+static zend_module_entry vphp_worker_module_entry;
+
 VPHP_API int vphp_engine_start(void) {
     /* Two threads calling this at once would each run php_module_startup() against the same
      * process-global module registry, SAPI struct and allocator. Measured as a SIGSEGV inside
@@ -696,10 +701,18 @@ static int engine_start_locked(void) {
     }
 
     /* The one call whose failure leaves a half-initialised engine behind, and
-     * the one place a startup bailout would otherwise escape into Rust. */
+     * the one place a startup bailout would otherwise escape into Rust.
+     *
+     * `additional_module` is the worker surface: its MINIT registers
+     * \Volucer\Worker\Envelope and its function table holds the two namespaced
+     * functions. Passing it here rather than registering them afterwards is not
+     * a preference — MINIT needs EG(current_module) to be set for the class
+     * registration to be legal, and the function table has to be in place before
+     * zend_startup() freezes GLOBAL_FUNCTION_TABLE, or no lane thread would ever
+     * see them. */
     zend_result rc = FAILURE;
     zend_first_try {
-        rc = php_module_startup(&g_sapi_module, NULL);
+        rc = php_module_startup(&g_sapi_module, &vphp_worker_module_entry);
     } zend_catch {
         set_last_error("a bailout occurred during PHP module startup");
         rc = FAILURE;
@@ -1292,3 +1305,844 @@ VPHP_API const char *vphp_request_log(size_t *out_len) {
 VPHP_API int vphp_request_had_fatal(void) {
     return g_fatal_seen;
 }
+
+/* ============================================================ worker mode ============================================================ */
+
+/*
+ * One PHP request, many HTTP requests.
+ *
+ * The per-request path above re-enters PHP's request lifecycle for every HTTP
+ * request: vphp_request_begin() -> script -> vphp_request_finish(), which is
+ * php_request_startup() / php_request_shutdown() either side. That is honest,
+ * and it is what vm_execute() does — but it means an application's bootstrap
+ * (autoload, framework kernel, container) runs once per request, which for a
+ * real PHP application is most of the request's cost.
+ *
+ * Worker mode inverts control. The ENTRYPOINT SCRIPT stays resident inside ONE
+ * PHP request for the life of the lane and loops over requests itself:
+ *
+ *     while (($envelope = \Volucer\Worker\take_request()) !== null) {
+ *         ... handle ...
+ *         \Volucer\Worker\send_response($status, $headers, $body);
+ *     }
+ *
+ * Everything above the loop runs once per lane instead of once per request. The
+ * per-request cost is two native function calls plus whatever the application
+ * does.
+ *
+ * # Why this is not merely "skip the request startup"
+ *
+ * php_request_shutdown() is what ends a request, and it is also what clears the
+ * state a request leaves behind: the SAPI output and headers, the object store,
+ * shutdown functions, output buffers, the INI modifications, the error
+ * high-water mark. A resident request gets none of that. So the reset shutdown
+ * would have done has to be done here, per iteration — and the part that CANNOT
+ * be reset (the user symbol table, class and function tables, constants,
+ * included files) is exactly the part a worker keeps on purpose. That is what
+ * makes the application's booted state persist.
+ *
+ * # Why the entrypoint runs under its own guard
+ *
+ * The script is long-lived, so exit() ends the LANE, not a request. A bailout
+ * inside it (memory_limit, a timeout, an extension bailing) leaves the executor
+ * in a state that cannot be repaired without the shutdown this mode does not
+ * perform, so it ends the lane too and the host replaces the thread. Both are
+ * reported to the host as what they are rather than swallowed.
+ */
+
+/* The host's side of the exchange for THIS lane. A thread-local because a lane is
+ * a thread and its ops belong to it; NULL on any thread that is not running a
+ * worker, which is what makes the native functions safe to call from an ordinary
+ * per-request script — they answer null instead of crashing. */
+ZEND_TLS const vphp_worker_ops *g_worker_ops;
+
+/* Set while an entrypoint script is resident on this thread. */
+ZEND_TLS int g_worker_active;
+
+/* 1 while a request is in flight: take_request() returned a request whose
+ * send_response has not been called yet. Answers both "did the loop ever start"
+ * and "was a request left unanswered", and refuses a second take_request before
+ * the previous one was answered — which would otherwise drop a response
+ * silently. */
+ZEND_TLS int g_worker_in_flight;
+
+/* The timeout each request in this lane gets, in seconds. 0 disarms, matching
+ * PHP's own max_execution_time=0. Set by vphp_worker_run(). */
+ZEND_TLS zend_long g_worker_timeout_seconds;
+
+/* The request the script is currently holding. Owned by the host and borrowed
+ * for the iteration — see the ABI's lifetime rule. Kept in a thread-local so
+ * send_response() and the envelope accessors can reach it. */
+ZEND_TLS vphp_worker_request g_worker_request;
+
+/* Incremented on every take_request() that returns a request. */
+ZEND_TLS zend_long g_worker_generation;
+
+/* \Volucer\Worker\Envelope, registered by the worker module's MINIT. */
+static zend_class_entry *vphp_envelope_ce = NULL;
+
+/* The private property carrying an envelope's generation. */
+#define VPHP_ENVELOPE_PROP "_volucerGeneration"
+
+/* --------------------------------------------------- the envelope class */
+
+/*
+ * \Volucer\Worker\Envelope is a real class rather than a stdClass, so an adapter
+ * can type-hint it and a typo is an error rather than a null property. Its data
+ * is NOT copied into properties: every accessor reads the thread-locals above,
+ * which are valid until this iteration's send_response. Copying would put an
+ * allocation per field per request on the hot path to avoid a lifetime rule the
+ * host already has to follow.
+ *
+ * The generation stamp is what makes a STASHED envelope detectable. A script that
+ * parks its envelope in a global and reads it during a later request would
+ * otherwise be handed the next request's data. It gets an empty answer instead:
+ * wrong-but-safe rather than wrong-and-leaking.
+ *
+ * Deliberately absent: parsed query/posto bodies. Those are an adapter concern —
+ * parse_str() and the framework's own body parsing do them better than a
+ * reimplementation here would, and `body()` plus `queryString()` hand over the
+ * exact bytes they need.
+ */
+
+/* The live-envelope test every accessor performs. */
+static int envelope_is_current(zval *object) {
+    zval *gen;
+    if (!object || Z_TYPE_P(object) != IS_OBJECT
+        || !instanceof_function(Z_OBJCE_P(object), vphp_envelope_ce)) {
+        return 0;
+    }
+    gen = zend_read_property(vphp_envelope_ce, Z_OBJ_P(object),
+                             ZEND_STRL(VPHP_ENVELOPE_PROP), 0, NULL);
+    return gen && Z_TYPE_P(gen) == IS_LONG && Z_LVAL_P(gen) == g_worker_generation;
+}
+
+/* Build one PHP array from an array of pairs.
+ *
+ * An empty source yields an empty array rather than NULL: every accessor is
+ * documented to return an array, so an adapter writing
+ * `$request->headers()['Host'] ?? null` does not have to null-check the array.
+ * The strings are copied, which is what makes the array safe to keep past the
+ * iteration even though the request itself is not. */
+static void build_pairs_array(zval *out, const vphp_pair *pairs, size_t count) {
+    array_init_size(out, (uint32_t)count);
+    if (!pairs) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!pairs[i].name || pairs[i].name_len == 0) {
+            continue;
+        }
+        add_assoc_stringl_ex(out, pairs[i].name, pairs[i].name_len,
+                             (char *)(pairs[i].value ? pairs[i].value : ""),
+                             pairs[i].value ? pairs[i].value_len : 0);
+    }
+}
+
+static PHP_METHOD(Volucer_Worker_Envelope, serverVars) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        array_init(return_value);
+        return;
+    }
+    build_pairs_array(return_value, g_worker_request.server, g_worker_request.server_count);
+}
+
+static PHP_METHOD(Volucer_Worker_Envelope, headers) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        array_init(return_value);
+        return;
+    }
+    build_pairs_array(return_value, g_worker_request.headers, g_worker_request.header_count);
+}
+
+/* The HTTP method. */
+static PHP_METHOD(Volucer_Worker_Envelope, method) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        RETURN_EMPTY_STRING();
+    }
+    RETURN_STRINGL(g_worker_request.method ? g_worker_request.method : "",
+                   g_worker_request.method_len);
+}
+
+/* The path, without a query string — what a router matches on. */
+static PHP_METHOD(Volucer_Worker_Envelope, path) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        RETURN_EMPTY_STRING();
+    }
+    RETURN_STRINGL(g_worker_request.path ? g_worker_request.path : "",
+                   g_worker_request.path_len);
+}
+
+/* The whole request target, path and query — what a framework logs, and what
+ * REQUEST_URI carries in per-request mode. */
+static PHP_METHOD(Volucer_Worker_Envelope, uri) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        RETURN_EMPTY_STRING();
+    }
+    RETURN_STRINGL(g_worker_request.uri ? g_worker_request.uri : "",
+                   g_worker_request.uri_len);
+}
+
+/* The raw query string, without the leading '?'. */
+static PHP_METHOD(Volucer_Worker_Envelope, queryString) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        RETURN_EMPTY_STRING();
+    }
+    RETURN_STRINGL(g_worker_request.query ? g_worker_request.query : "",
+                   g_worker_request.query_len);
+}
+
+/* ?string. The null-versus-empty distinction is preserved all the way from the
+ * host, because PHP's own body parsing treats the two differently. */
+static PHP_METHOD(Volucer_Worker_Envelope, contentType) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis()) || !g_worker_request.content_type) {
+        RETURN_NULL();
+    }
+    RETURN_STRINGL(g_worker_request.content_type, g_worker_request.content_type_len);
+}
+
+static PHP_METHOD(Volucer_Worker_Envelope, cookieHeader) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis()) || !g_worker_request.cookie) {
+        RETURN_NULL();
+    }
+    RETURN_STRINGL(g_worker_request.cookie, g_worker_request.cookie_len);
+}
+
+/* The raw request body: the same bytes php://input would read in per-request
+ * mode, and the same bytes an adapter hands a PSR-7 stream. */
+static PHP_METHOD(Volucer_Worker_Envelope, body) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        RETURN_EMPTY_STRING();
+    }
+    RETURN_STRINGL(g_worker_request.body ? g_worker_request.body : "",
+                   g_worker_request.body_len);
+}
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_envelope_noargs, 0, 0, 0)
+ZEND_END_ARG_INFO()
+
+static const zend_function_entry vphp_envelope_methods[] = {
+    PHP_ME(Volucer_Worker_Envelope, serverVars,   arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, headers,      arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, method,       arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, path,         arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, uri,          arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, queryString,  arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, contentType,  arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, cookieHeader, arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, body,         arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
+
+/* --------------------------------------------------- the native functions */
+
+/*
+ * The per-iteration reset: everything php_request_shutdown() would have cleared
+ * that a new request must not inherit.
+ *
+ * Every field mirrors what vphp_request_begin() resets after
+ * php_request_startup(), which is the safety argument — the two paths reset the
+ * same set. What is deliberately absent is the lifecycle itself: the user symbol
+ * table, class and function tables and included-files list survive, because that
+ * is the application the mode exists to keep booted.
+ */
+static void worker_reset_iteration(void) {
+    /* Capture buffers: the previous response's body, headers and log. */
+    g_output_len = 0;
+    g_headers_len = 0;
+    g_span_count = 0;
+    g_log_len = 0;
+    g_fatal_seen = 0;
+    g_status = 200;
+    g_body_pos = 0;
+    g_exit_unwound = 0;
+
+    /* Drop the headers the previous response emitted. In per-request mode
+     * php_request_shutdown() does this; a resident request never runs it, so
+     * without this every response accumulates every earlier response's headers —
+     * a second Set-Cookie after the first cookie, a stale Cache-Control after the
+     * first one was set. */
+    zend_llist_clean(&SG(sapi_headers).headers);
+    if (SG(sapi_headers).mimetype) {
+        efree(SG(sapi_headers).mimetype);
+        SG(sapi_headers).mimetype = NULL;
+    }
+
+    /* The same three the per-request path resets after startup, for the same
+     * reason: a prior request's explicit status or sent-headers flag otherwise
+     * leaks in, so a handler returning 200 reports the previous request's 201 or
+     * a previous fatal's 500. */
+    SG(sapi_headers).http_response_code = 200;
+    SG(headers_sent) = 0;
+    SG(request_info).no_headers = 0;
+
+    /* PG(last_error_type) is a high-water mark that request startup would have
+     * cleared. Without this, one fatal early in the lane's life makes every later
+     * response report had_fatal. */
+    PG(last_error_type) = 0;
+
+    /* The request pointers, cleared so the gap between iterations cannot read the
+     * previous request's bytes. */
+    memset(&g_worker_request, 0, sizeof(g_worker_request));
+    g_body = NULL;
+    g_body_len = 0;
+    g_body_pos = 0;
+    g_cookie = NULL;
+
+    /* Userland output buffers. A script that called ob_start() and never closed
+     * it would otherwise nest one buffer deeper on every request until the
+     * process died — the classic worker-mode leak. Ending them flushes whatever
+     * the previous request left into the capture buffer the lines above have
+     * already discarded.
+     *
+     * Under a guard, because an ob handler is userland code that may throw. */
+    zend_try {
+        php_output_end_all();
+    } zend_catch {
+        /* A throwing handler forfeits its buffer; the reset continues. */
+    } zend_end_try();
+
+    /* An exception pending at the iteration boundary belongs to the last handler,
+     * not this one. */
+    if (EG(exception)) {
+        zend_clear_exception();
+    }
+
+    /* The execution timer must not be armed while this thread is idle: an
+     * unbounded wait in take_request would trip it and kill a healthy lane.
+     * take_request re-arms it per request. */
+    zend_try {
+        zend_unset_timeout();
+    } zend_end_try();
+    EG(timeout_seconds) = 0;
+
+    g_worker_in_flight = 0;
+}
+
+/*
+ * \Volucer\Worker\take_request(): ?\Volucer\Worker\Envelope
+ *
+ * Runs the per-iteration reset, blocks in the host for the next request, and
+ * returns an Envelope — or null when the host said the lane should end.
+ *
+ * The reset happens BEFORE the block, so the finished response's headers and
+ * output are already released while this thread is idle. That ordering is what
+ * makes an idle lane hold no memory belonging to a completed request.
+ */
+static PHP_FUNCTION(volucer_worker_take_request) {
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    if (!g_worker_active || !g_worker_ops || !g_worker_ops->take_request) {
+        /* Called outside a worker: an ordinary per-request script that imported
+         * the SDK. Null is the correct answer — it ends a `while (... !== null)`
+         * loop immediately rather than hanging. */
+        RETURN_NULL();
+    }
+
+    if (g_worker_in_flight) {
+        /* The script asked for a second request without answering the first. That
+         * response would be lost silently, so this is a hard error: an adapter bug
+         * that only appears under load is worse than one that appears on the
+         * first request. */
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\take_request() was called again before "
+                         "\\Volucer\\Worker\\send_response() answered the previous request");
+        RETURN_NULL();
+    }
+
+    worker_reset_iteration();
+
+    vphp_worker_request req;
+    memset(&req, 0, sizeof(req));
+    int have = g_worker_ops->take_request(&req, g_worker_ops->context);
+
+    if (have != 1) {
+        if (have < 0) {
+            /* The host failed rather than finished. Recorded so a diagnostic can
+             * say so; the script still sees null, because there is no request to
+             * hand it. */
+            set_last_error("the host's take_request callback failed");
+        }
+        /* 0 is a graceful end: drain, recycle, or shutdown. Either way the
+         * script's loop ends, which is what null means. */
+        RETURN_NULL();
+    }
+
+    /* The envelope accessors read these thread-locals, so the request is
+     * published before the object that reads it exists. */
+    g_worker_request = req;
+    g_worker_generation++;
+    g_worker_in_flight = 1;
+
+    /* The state php://input, $_POST parsing and any framework reading request
+     * info directly will consult. Assigned from the host's borrowed pointers,
+     * which is why the ABI requires them to outlive this iteration. */
+    g_body = req.body;
+    g_body_len = req.body_len;
+    g_body_pos = 0;
+    g_cookie = req.cookie;
+
+    SG(request_info).request_method = (char *)req.method;
+    SG(request_info).request_uri = (char *)req.uri;
+    SG(request_info).query_string = (char *)req.query;
+    SG(request_info).content_type = req.content_type;
+    SG(request_info).cookie_data = (char *)req.cookie;
+    SG(request_info).content_length = (zend_long)req.body_len;
+
+    /* A fresh response is being produced, so the SAPI must not believe headers
+     * already went out. php_request_startup() would have arranged this; the reset
+     * above and these two lines are its replacement on this path. */
+    SG(sapi_headers).http_response_code = 200;
+    SG(headers_sent) = 0;
+
+    /* Arm the timer for THIS request only. A request with no deadline leaves it
+     * disarmed, matching max_execution_time=0. */
+    if (g_worker_timeout_seconds > 0) {
+        zend_try {
+            zend_set_timeout(g_worker_timeout_seconds, 1);
+        } zend_end_try();
+    }
+
+    object_init_ex(return_value, vphp_envelope_ce);
+    zend_update_property_long(vphp_envelope_ce, Z_OBJ_P(return_value),
+                              ZEND_STRL(VPHP_ENVELOPE_PROP), g_worker_generation);
+}
+
+/*
+ * \Volucer\Worker\send_response(int $status, array $headers, string $body): void
+ *
+ * Hands one response to the host.
+ */
+static PHP_FUNCTION(volucer_worker_send_response) {
+    zend_long status = 200;
+    zval *headers = NULL;
+    zend_string *body = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(3, 3)
+        Z_PARAM_LONG(status)
+        Z_PARAM_ARRAY(headers)
+        Z_PARAM_STR(body)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!g_worker_active || !g_worker_ops || !g_worker_ops->send_response) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\send_response() was called outside a worker lane");
+        return;
+    }
+    if (!g_worker_in_flight) {
+        /* Answering a request that was never handed out — a stale envelope, or two
+         * sends for one take. The host has no request to match this against, so
+         * delivering it would answer the NEXT one. */
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\send_response() was called with no request in flight");
+        return;
+    }
+
+    /* The element count is an upper bound. A value may be a string or a list of strings: the PSR-7
+     * shape every PHP framework produces is `array<string, list<string>>`, because a field such as
+     * Set-Cookie repeats and a flat map cannot say so. A list value becomes one header per element.
+     *
+     * An entry with no string key, or a value that cannot become a string, is skipped rather than
+     * failing the whole response — the rest of the headers are still worth sending. */
+    uint32_t capacity = zend_hash_num_elements(Z_ARRVAL_P(headers));
+    uint32_t built = 0;
+    vphp_pair *pairs = NULL;
+    zend_string **owned = NULL;
+
+    if (capacity > 0) {
+        pairs = safe_emalloc(capacity, sizeof(*pairs), 0);
+        owned = safe_emalloc(capacity, sizeof(*owned), 0);
+
+        zend_string *key;
+        zval *val;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(headers), key, val) {
+            /* A numeric-keyed entry is a list, not a header map; a header with no name cannot be
+             * sent. Skipping is louder than guessing. */
+            if (!key || ZSTR_LEN(key) == 0) {
+                continue;
+            }
+            if (Z_TYPE_P(val) == IS_ARRAY) {
+                /* A repeated field: one header per element, in order. The array is grown once for the
+                 * whole group so the pointers already stored stay valid — `safe_erealloc` may move the
+                 * block, and `owned` is what a later free needs, not an interior pointer. */
+                uint32_t extra = zend_hash_num_elements(Z_ARRVAL_P(val));
+                uint32_t total = built + extra;
+                pairs = safe_erealloc(pairs, total, sizeof(*pairs), 0);
+                owned = safe_erealloc(owned, total, sizeof(*owned), 0);
+                capacity = total;
+
+                zval *item;
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
+                    if (built >= total) {
+                        break;
+                    }
+                    zend_string *value = zval_get_string(item);
+                    pairs[built].name      = ZSTR_VAL(key);
+                    pairs[built].name_len  = ZSTR_LEN(key);
+                    pairs[built].value     = ZSTR_VAL(value);
+                    pairs[built].value_len = ZSTR_LEN(value);
+                    owned[built]           = value;
+                    built++;
+                } ZEND_HASH_FOREACH_END();
+                continue;
+            }
+            /* zval_get_string always returns a string this call owns — the original with a reference
+             * added, or a fresh conversion — so holding it until after the callback keeps the host's
+             * borrowed pointers valid for exactly as long as the ABI allows. */
+            zend_string *value = zval_get_string(val);
+            pairs[built].name      = ZSTR_VAL(key);
+            pairs[built].name_len  = ZSTR_LEN(key);
+            pairs[built].value     = ZSTR_VAL(value);
+            pairs[built].value_len = ZSTR_LEN(value);
+            owned[built]           = value;
+            built++;
+        } ZEND_HASH_FOREACH_END();
+    }
+
+    vphp_worker_response response;
+    memset(&response, 0, sizeof(response));
+    response.status       = (int)status;
+    response.headers      = pairs;
+    response.header_count = built;
+    response.body         = ZSTR_VAL(body);
+    response.body_len     = ZSTR_LEN(body);
+
+    /* The request is answered whatever the host does with it. Cleared before the
+     * call so a throwing host cannot leave take_request refusing for ever. */
+    g_worker_in_flight = 0;
+
+    /* The callback may not unwind and may not call back in, so a bailout escaping
+     * it is a host bug — but guarding is still right, because unguarded it would
+     * reach the entrypoint's own guard and be reported as the SCRIPT bailing,
+     * which is the diagnostic that sends someone to the wrong component. */
+    zend_try {
+        g_worker_ops->send_response(&response, g_worker_ops->context);
+    } zend_catch {
+        /* Nothing to undo: the response is delivered either way. */
+    } zend_end_try();
+
+    for (uint32_t i = 0; i < built; i++) {
+        zend_string_release(owned[i]);
+    }
+    if (owned) { efree(owned); }
+    if (pairs) { efree(pairs); }
+}
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_take_request, 0, 0, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_send_response, 0, 0, 3)
+    ZEND_ARG_INFO(0, status)
+    ZEND_ARG_INFO(0, headers)
+    ZEND_ARG_INFO(0, body)
+ZEND_END_ARG_INFO()
+
+/* The free functions. The fully-qualified name is required: a namespaced function
+ * is stored lowercased with a backslash separator, so
+ * `\Volucer\Worker\take_request()` resolves only against an entry named exactly
+ * this way. */
+static const zend_function_entry vphp_worker_functions[] = {
+    ZEND_NS_NAMED_FE("Volucer\\Worker", take_request,
+                     ZEND_FN(volucer_worker_take_request),
+                     arginfo_volucer_worker_take_request)
+    ZEND_NS_NAMED_FE("Volucer\\Worker", send_response,
+                     ZEND_FN(volucer_worker_send_response),
+                     arginfo_volucer_worker_send_response)
+    PHP_FE_END
+};
+
+/* --------------------------------------------------- module registration */
+
+/*
+ * MINIT for the worker surface.
+ *
+ * The class must be registered HERE rather than from the bare embed startup shim:
+ * zend_register_internal_class() reads EG(current_module) while registering the
+ * method table, and EG(current_module) is non-NULL only inside a real module's
+ * MINIT. Registering the class where EG(current_module) is NULL does not fail —
+ * it crashes.
+ *
+ * Registering it from MINIT also puts the functions in CG(function_table) during
+ * module startup, which is the table zend_startup() freezes into
+ * GLOBAL_FUNCTION_TABLE — the one every TSRM thread copies when it attaches. A
+ * registration made after startup lands in a table no lane thread ever reads.
+ */
+static PHP_MINIT_FUNCTION(volucer_worker) {
+    zend_class_entry ce;
+    INIT_NS_CLASS_ENTRY(ce, "Volucer\\Worker", "Envelope", vphp_envelope_methods);
+    vphp_envelope_ce = zend_register_internal_class(&ce);
+    if (!vphp_envelope_ce) {
+        return FAILURE;
+    }
+    vphp_envelope_ce->ce_flags |= ZEND_ACC_FINAL;
+
+    /* Declared NULL and private: an adapter must not see the stamp, and a script
+     * that could write it could defeat the stale-envelope check. A NULL default is
+     * deliberately the only kind — an internal class's default property table
+     * cannot hold a refcounted value. */
+    zend_declare_property_null(vphp_envelope_ce, ZEND_STRL(VPHP_ENVELOPE_PROP),
+                               ZEND_ACC_PRIVATE);
+
+    return SUCCESS;
+}
+
+/* The module whose MINIT and function table carry the worker surface. Passed to
+ * php_module_startup() as its `additional_module`, which is what gives MINIT the
+ * module context it needs and puts the functions where lanes will find them. */
+static zend_module_entry vphp_worker_module_entry = {
+    STANDARD_MODULE_HEADER,
+    "volucer_worker",            /* name */
+    vphp_worker_functions,       /* functions: the namespaced free functions */
+    PHP_MINIT(volucer_worker),   /* MINIT: registers the Envelope class */
+    NULL,                        /* MSHUTDOWN */
+    NULL,                        /* RINIT */
+    NULL,                        /* RSHUTDOWN */
+    NULL,                        /* MINFO */
+    "1.0",                       /* version */
+    STANDARD_MODULE_PROPERTIES
+};
+
+/* --------------------------------------------------- the resident request */
+
+/*
+ * Run the entrypoint once, under a guard, and classify how it ended.
+ *
+ * The same SETJMP/classification shape as run_script() above, for the same reason:
+ * the difference between "the loop ended" and "a bailout killed it" is only
+ * visible here, and the two mean opposite things to the host.
+ */
+static int run_worker_script(const char *entrypoint) {
+    int result = VPHP_OK;
+
+    JMP_BUF *outer = EG(bailout);
+    JMP_BUF frame;
+    EG(bailout) = &frame;
+
+    int state = BAILOUT_NONE;
+    int saved = bailout_span_begin(state);
+
+    if (SETJMP(frame) == 0) {
+        zend_file_handle primary;
+        zend_stream_init_filename(&primary, entrypoint);
+
+        zend_try {
+            PG(during_request_startup) = 0;
+            zend_op_array *op_array = zend_compile_file(&primary, ZEND_REQUIRE);
+            if (primary.opened_path) {
+                zend_hash_add_empty_element(&EG(included_files), primary.opened_path);
+            }
+            if (!op_array) {
+                if (EG(exception)) {
+                    zend_try {
+                        zend_exception_error(EG(exception), E_ERROR);
+                    } zend_end_try();
+                }
+                result = VPHP_BAILOUT;
+            } else {
+                zend_execute(op_array, NULL);
+#if PHP_VERSION_ID < 80600
+                zend_exception_restore();
+#endif
+                if (UNEXPECTED(EG(exception))) {
+                    if (zend_is_unwind_exit(EG(exception))) {
+                        /* The script exited. In worker mode that ends the LANE, not
+                         * a request: a framework calling exit() has asked to stop
+                         * serving. Between requests that is a clean stop;
+                         * mid-request it is a lost answer, which the host reports
+                         * as a 500 for the request still in flight. */
+                        zend_clear_exception();
+                        result = g_worker_in_flight ? VPHP_EXIT : VPHP_OK;
+                    } else {
+                        if (Z_TYPE(EG(user_exception_handler)) != IS_UNDEF) {
+                            zend_user_exception_handler();
+                        }
+                        if (EG(exception)) {
+                            /* Reports the uncaught Throwable as a fatal and clears
+                             * it, exactly as the engine's own loop does. */
+                            zend_try {
+                                zend_exception_error(EG(exception), E_ERROR);
+                            } zend_end_try();
+                        }
+                        result = VPHP_OK;
+                    }
+                }
+                zend_destroy_static_vars(op_array);
+                destroy_op_array(op_array);
+                efree_size(op_array, sizeof(zend_op_array));
+            }
+        } zend_catch {
+            result = VPHP_BAILOUT;
+        } zend_end_try();
+
+        zend_destroy_file_handle(&primary);
+    } else {
+        /* A bailout raised outside the script's own guard. */
+        result = VPHP_BAILOUT;
+    }
+
+    EG(bailout) = outer;
+    state = bailout_span_end(state, saved);
+
+#ifdef VPHP_HAS_DELAYED_OOM
+    /* While this state is HANDLED, zend_call_function() refuses every callback, so
+     * the shutdown this function's caller runs would silently skip every shutdown
+     * function and output handler. */
+    if (EG(delayed_oom).state == ZEND_OOM_STATE_HANDLED) {
+        EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
+    }
+#endif
+
+    if (state == BAILOUT_GENUINE) {
+        /* The resident request cannot be repaired without the shutdown this mode
+         * will not perform, so the lane is finished and the host replaces the
+         * thread. A timeout is told apart because it is the one bailout that is
+         * not a defect. */
+        if (PG(last_error_message)
+            && strncmp(ZSTR_VAL(PG(last_error_message)),
+                       "Maximum execution time of", 25) == 0) {
+            return VPHP_TIMEOUT;
+        }
+        return VPHP_BAILOUT;
+    }
+
+    /* A fatal recorded while the script ran — an uncaught Throwable, an OOM
+     * reported with E_DONT_BAIL — is still a fatal even though the engine returned
+     * normally. Same mask as the per-request path. */
+    const int fatal_mask = E_ERROR | E_CORE_ERROR | E_COMPILE_ERROR
+                           | E_USER_ERROR | E_RECOVERABLE_ERROR | E_PARSE;
+    if (PG(last_error_type) & fatal_mask) {
+        g_fatal_seen = 1;
+    }
+
+    return result;
+}
+
+/*
+ * Boot `entrypoint` inside ONE PHP request and run the lane's loop.
+ *
+ * The request started here is closed exactly once, at the end, by design. That
+ * single line is the difference between this mode and per-request mode, and it is
+ * why everything the application allocated at boot survives.
+ */
+VPHP_API int vphp_worker_run(const char *entrypoint, const vphp_worker_ops *ops) {
+    if (!g_engine_running) {
+        return VPHP_NO_ENGINE;
+    }
+    if (!g_attached) {
+        return VPHP_NOT_ATTACHED;
+    }
+    if (!entrypoint || !ops || !ops->take_request || !ops->send_response) {
+        set_last_error("vphp_worker_run needs an entrypoint and both callbacks");
+        return VPHP_STARTUP_FAILED;
+    }
+    if (g_worker_active) {
+        set_last_error("this thread is already running a worker");
+        return VPHP_STARTUP_FAILED;
+    }
+    if (g_request_active) {
+        /* A per-request iteration was left open on this thread. The resident
+         * request would then be a second one on top of it, which is the state
+         * php_request_startup() documents as invalid. */
+        set_last_error("this thread has a request still open; finish it first");
+        return VPHP_STARTUP_FAILED;
+    }
+
+    worker_reset_iteration();
+    g_worker_ops = ops;
+    g_worker_generation = 0;
+
+    /* The request the entrypoint lives in. SG(request_info) is deliberately almost
+     * empty: the boot section is not an HTTP request, and a framework that reads
+     * $_SERVER there should see what it would see under a CLI-ish bootstrap rather
+     * than a stale request from another lane.
+     *
+     * SG(server_context) stays NULL so sapi_activate() does not try to read a body
+     * that does not exist. */
+    SG(request_info).request_method = NULL;
+    SG(request_info).request_uri = NULL;
+    SG(request_info).query_string = NULL;
+    SG(request_info).content_type = NULL;
+    SG(request_info).cookie_data = NULL;
+    SG(request_info).content_length = 0;
+    SG(request_info).path_translated = (char *)entrypoint;
+    SG(request_info).proto_num = 1001;
+    SG(request_info).argc = 0;
+    SG(request_info).argv = NULL;
+    SG(server_context) = NULL;
+
+    zend_result started = FAILURE;
+    zend_try {
+        started = php_request_startup();
+    } zend_catch {
+        started = FAILURE;
+    } zend_end_try();
+
+    if (started != SUCCESS) {
+        /* A half-started request must be torn down: it is not resident yet, so the
+         * argument that forbids the shutdown does not apply here. */
+        zend_try { php_request_shutdown(NULL); } zend_catch { } zend_end_try();
+        g_worker_ops = NULL;
+        set_last_error("php_request_startup() failed for the worker entrypoint");
+        return VPHP_STARTUP_FAILED;
+    }
+
+    g_request_active = 1;
+    g_worker_active = 1;
+
+    /* The boot section is not a request and must not be time-limited: a framework
+     * bootstrap can legitimately take seconds. take_request() arms a fresh limit
+     * per real request instead. */
+    zend_try { zend_unset_timeout(); } zend_end_try();
+    EG(timeout_seconds) = 0;
+
+    /* A request startup normally resets these; the resident one has to, once, so
+     * the first iteration starts from the state every later one does. */
+    SG(sapi_headers).http_response_code = 200;
+    SG(headers_sent) = 0;
+    SG(request_info).no_headers = 0;
+
+    int result = run_worker_script(entrypoint);
+
+    /* A request the script never answered. The host synthesizes a 500 for it;
+     * nothing is sent from here, because the lane is ending and inventing a
+     * response from whatever the capture buffer holds would deliver a body the
+     * script never produced. */
+    g_worker_in_flight = 0;
+
+    g_worker_active = 0;
+    g_worker_ops = NULL;
+
+    /* The tail of php_request_shutdown() that this file runs itself, for the same
+     * reason run_script()'s caller does: shutdown functions and output buffers
+     * execute userland code, and skipping them here would leak whatever the last
+     * request left open. Then the ONE resident request ends. */
+    zend_try {
+        php_call_shutdown_functions();
+    } zend_catch { } zend_end_try();
+    php_free_shutdown_functions();
+    zend_try {
+        php_output_end_all();
+    } zend_catch { } zend_end_try();
+
+    zend_try { php_request_shutdown(NULL); } zend_catch { } zend_end_try();
+    g_request_active = 0;
+
+    worker_reset_iteration();
+
+    return result;
+}
+
+VPHP_API int vphp_worker_supported(void) {
+    return 1;
+}
+
+

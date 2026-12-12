@@ -25,9 +25,9 @@ Volucer will talk to is the next piece.
 | `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
 | `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture |
 | `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK |
-| `volucer-php-module` | Implemented: `volucer_php.so`/`.dll`, a nine-function C ABI over one engine, direct in-process requests |
+| `volucer-php-module` | Implemented: `volucer_php.so`/`.dll`, a nine-function C ABI over one engine, direct in-process requests, and the optional worker entry points |
 | `volucer-module` (loader) | Implemented in the Volucer repository, not here — see [Where the loader lives](#where-the-loader-lives) |
-| `embedded_language` backend | Implemented in the Volucer repository against this module |
+| `embedded_language` backend | Implemented in the Volucer repository against this module, in both `per_request` and `worker` modes |
 | `volucer-php-host` executable | Not started |
 
 ## Crates
@@ -696,6 +696,45 @@ Interleaved against ePHPm `per_request` on the same host, three rounds, same ses
 29.3k to 37.0k at c=32 is a 26% gain from configuration alone, and p99 at c=32 is 45% lower than
 ePHPm's. The remaining ~13% is per-request PHP work plus Volucer's dispatch — the profile now has the
 same shape as ePHPm's, which is the evidence that it is a difference in volume rather than a missing
+### Worker mode closes the gap, and it is a mode rather than a transport
+
+Everything above measures `per_request`: a complete PHP request lifecycle for every HTTP request, so
+the application's bootstrap is paid once per request. `mode = "worker"` boots the entrypoint **once
+per lane** inside one resident request and loops over requests instead - the `mod_php` shape applied
+to a framework.
+
+The numbers below are the same rig, the same application, the same PHP 8.5.13 build, `wrk` 10s,
+interleaved, two rounds each:
+
+| | c=32 | c=128 | p50 @c=128 |
+|---|---:|---:|---:|
+| ePHPm `worker`, 4 concurrency | 88,135 / 89,291 | 144,839 / 143,235 | 0.84 ms |
+| **this module, `worker`, 4 lanes** | **90,470 / 90,561** | **136,334 / 135,609** | 0.87 ms |
+| ePHPm `per_request`, 12 concurrency | 124,103 / 122,630 | 225,080 / 231,044 | 0.47 ms |
+| this module, `per_request`, 12 lanes | 48,480 / 49,625 | 69,454 / 68,944 | 1.77 ms |
+
+**Worker-to-worker this module is at parity** - 1.03x at c=32 and 0.94x at c=128, p50 within 4% -
+where `per_request` is 0.39x and 0.31x of ePHPm's `per_request`.
+
+The comparison that isolates the mode is against *our own* `per_request`, because nothing else
+changes: **1.9x at c=32 and 2.0x at c=128**, one configuration line. That is the bootstrap.
+
+A note on reading the table: ePHPm's `per_request` outruns its own `worker` here, and that is not a
+contradiction. Its `per_request` arm ran 12 threads and the worker arm 4, because a worker lane is a
+resident interpreter and the two knobs do not mean the same thing. Worker-to-worker is the matched
+pair.
+
+### What worker mode requires of an application
+
+A resident request is not reset for you. `php_request_shutdown()` is what clears the SAPI output,
+headers, status, output buffers and the error high-water mark; this mode never calls it between
+requests, so the module performs that reset itself at the top of every iteration. The conformance
+suite asserts it: a `Set-Cookie` from request 1 does not appear on request 2, and a `404` from
+request 2 does not become request 3's status.
+
+What nothing can reset is the application's own state - that is what the mode exists to keep. An
+object that accumulates request data on a resident instance will leak it into the next request, which
+is why Volucer's `check` prints `per-request reset: no (application-scoped worker)`.
 mechanism.
 
 ### The module is fast; the numbers say so directly
