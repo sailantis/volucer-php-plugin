@@ -260,14 +260,25 @@ unsafe fn load_globally(path: &Path) -> Result<Library, String> {
 ///
 /// # Safety
 ///
-/// As the Unix arm.
+/// As the Unix arm, but **with the module's own directory on the search path**.
 ///
 /// Windows has no `RTLD_LOCAL`/`RTLD_GLOBAL` distinction: a loaded DLL's exports are visible to the
 /// whole process, which is the behaviour the module needs and the reason an extension resolves here
 /// without an equivalent flag.
+///
+/// What Windows *does* not do is search the loading DLL's own directory. Plain `Library::new` is
+/// `LoadLibraryExW(path, NULL, 0)`, which resolves a module's dependencies against the **process**
+/// search order, so a package whose engine sits beside the module fails with
+/// `ERROR_MOD_NOT_FOUND` on any machine that does not already have PHP on `PATH` — and succeeds on
+/// the machine that built it. That is the same bug `volucer-module`'s loader had; measured, and
+/// `LOAD_WITH_ALTERED_SEARCH_PATH` is the flag that fixes it.
 #[cfg(windows)]
 unsafe fn load_globally(path: &Path) -> Result<Library, String> {
-    unsafe { Library::new(path) }.map_err(|e| format!("LoadLibrary({}): {e}", path.display()))
+    use libloading::os::windows::{Library as OsLibrary, LOAD_WITH_ALTERED_SEARCH_PATH};
+
+    let library = unsafe { OsLibrary::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH) }
+        .map_err(|e| format!("LoadLibrary({}): {e}", path.display()))?;
+    Ok(library.into())
 }
 
 fn main() {

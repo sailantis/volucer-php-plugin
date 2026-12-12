@@ -115,6 +115,14 @@ pub struct Sdk {
     pub header_version: String,
     /// The PHP version the *engine* reports, when an engine is present to ask.
     pub engine_version: Option<String>,
+    /// The Zend module API the headers declare, e.g. `20250925`.
+    ///
+    /// **The number an extension is compiled against.** A PHP version says which interpreter an
+    /// operator meant; this says which binary interface its extensions were built for, and two
+    /// builds of the same version can differ. A manifest records this and a host compares it against
+    /// what the module reports, so it is read from the same headers the build uses rather than
+    /// written by hand — the one place it cannot be wrong.
+    pub module_api: Option<u32>,
     /// Whether the headers and the engine were built with ZTS.
     pub thread_safety: ThreadSafety,
     /// Whether the engine is a static archive or a shared object.
@@ -218,8 +226,29 @@ fn header_version(include_dir: &Path) -> Result<String, SdkError> {
     })
 }
 
-/// Whether `config.w32.h` or `CONFIGURE_COMMAND` says the headers are thread safe.
+/// The Zend module API from `Zend/zend_modules.h`.
 ///
+/// `#define ZEND_MODULE_API_NO 20250925`. Read from the header rather than taken from a constant,
+/// because it is the header the build compiles against: a constant would be right until the SDK was
+/// swapped, which is exactly the mistake this number exists to catch.
+fn header_module_api(include_dir: &Path) -> Option<u32> {
+    let path = include_dir.join("Zend").join("zend_modules.h");
+    let text = std::fs::read_to_string(&path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("#define ZEND_MODULE_API_NO ") else {
+            continue;
+        };
+        // The value is a plain integer; a build that defines it in terms of something else is one
+        // this cannot read, and `None` is the honest answer rather than a guess.
+        if let Ok(value) = rest.trim().parse::<u32>() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Whether `config.w32.h` or `CONFIGURE_COMMAND` says the headers are thread safe.
 /// php-sdk's own Windows builds pass `--enable-zts`; windows.php.net's win32 configure defaults to
 /// thread safe and passes no flag at all, which is why "no flag" means ZTS there and not "unknown".
 /// A `--disable-zts` is the only unambiguous NTS signal in that file.
@@ -403,6 +432,7 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
     let engine_version = engine_dll.as_deref().and_then(engine_version_from_dll);
 
     let thread_safety = header_thread_safety(&include_dir);
+    let module_api = header_module_api(&include_dir);
 
     // On Windows the static embed archive imports the engine from `php8ts.dll`; a DLL anywhere in
     // the tree makes the effective linkage shared, which is the fact the TSRM cache define turns on.
@@ -424,6 +454,7 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
         engine_dll,
         header_version,
         engine_version,
+        module_api,
         thread_safety,
         linkage,
     };

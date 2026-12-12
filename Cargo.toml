@@ -2,13 +2,20 @@
 resolver = "2"
 members = ["crates/*"]
 
-# **Temporary, and it says so.** `volucer-module` is pinned to a Volucer release tag, and no release exists
-# yet that contains it — the crate moved into the Volucer repository in the same change that added this
-# conformance suite. The patch points the pin at the local checkout so the suite is real today; deleting
-# these three lines once `v0.9.0` is tagged is the only step left.
-[patch."https://github.com/sailantis/volucer"]
-volucer-module = { path = "../volucer/crates/volucer-module" }
-
+# **`volucer-module` resolves by path, and that is a visible statement rather than a convenience.**
+#
+# The crate moved into the Volucer repository, because a manifest and an ABI are promises the *host*
+# enforces, so the type that holds them belongs wherever the loader is. No release has been tagged
+# since (`v0.8.0` predates the crate), so there is no version to depend on yet.
+#
+# This used to be a `[patch]` over a `tag = "v0.9.0"` dependency, and the consequence was invisible:
+# the tag did not exist, so the pin could only ever resolve from a **stale `Cargo.lock`**. A fresh
+# checkout failed with `failed to find tag v0.9.0`, and the local build worked only because the lock
+# happened to be older than the change. Found by adding a second dependent crate and watching it fail
+# on a clean resolve.
+#
+# A path dependency is what the situation actually is. Once `v0.9.0` is tagged, change the entry in
+# `[workspace.dependencies]` to a `tag` pin and delete this comment; the README records the step.
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -18,6 +25,9 @@ repository = "https://github.com/sailantis/volucer-php-plugin"
 
 [workspace.dependencies]
 volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
+# The host-side ABI: the loader, the manifest and the package verifier. By path until `v0.9.0` is
+# tagged — see the comment above the workspace table for why that is the honest spelling today.
+volucer-module = { path = "../volucer/crates/volucer-module" }
 volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
 volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
 volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }

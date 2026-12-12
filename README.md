@@ -21,13 +21,15 @@ Volucer will talk to is the next piece.
 | Part | State |
 |---|---|
 | `volucer-language-protocol` | Implemented: framing, checksum negotiation, both channel halves, streaming, telemetry, round-trip tests |
-| `volucer-plugin` | Implemented: manifest, ABI negotiation, path validation, plugin discovery |
-| `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
+| `volucer-plugin` | Implemented: manifest, ABI negotiation, path validation, plugin discovery || `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
 | `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture |
 | `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK |
 | `volucer-php-module` | Implemented: `volucer_php.so`/`.dll`, a nine-function C ABI over one engine, direct in-process requests, and the optional worker entry points |
 | `volucer-module` (loader) | Implemented in the Volucer repository, not here — see [Where the loader lives](#where-the-loader-lives) |
+| `volucer-module` (manifest, discovery, package verification) | Implemented in the Volucer repository: a package's self-description, and the check that what it describes is what it contains |
+| `volucer-plugin` | A re-export of those types, so this repository has one dependency to name rather than a second definition |
 | `embedded_language` backend | Implemented in the Volucer repository against this module, in both `per_request` and `worker` modes |
+| Package assembly (`--example package`) | Implemented: writes the manifest from the SDK and verifies the result |
 | `volucer-php-host` executable | Not started |
 
 ## Crates
@@ -49,12 +51,19 @@ build rather than desynchronising a connection.
 
 ### `volucer-plugin`
 
-What a plugin package says about itself, and how Volucer finds it.
-- `plugin.toml` manifest: ABI, language, exact runtime version, PHP/Zend module APIs, target triple,
-  entry point, extension directory, capabilities.
+A thin re-export of the manifest and discovery types, which now live in `volucer-module` in the
+Volucer repository. It exists so this repository names one dependency rather than duplicating a type
+the host already enforces; see [Repository boundary](#repository-boundary) for why that moved.
+
+`plugin.toml` still describes: ABI, language, exact runtime version, PHP/Zend module APIs, target
+triple, artifacts (`module` and/or `host`), extension directory, and capabilities.
+
 - A **major** ABI mismatch is refused; a newer minor is accepted, because additions are additive.
 - A PHP package must declare `php_api` and `zend_module_api`. A version string alone is not enough:
   two 8.5 builds with different module APIs cannot share extensions.
+- **An artifact follows from a capability, in both directions.** A package that claims `embedded` must
+  name a `module`; one that claims `isolated_host` must name a `host`; and a declared artifact with no
+  capability that would select it is refused, because it is always a mistake.
 - Manifest paths must stay inside the package — a package cannot name `../host` as its executable.
 - Discovery is explicit: `VOLUCER_PLUGIN_PATH` or a configured directory. There is no implicit search
   of the executable's own directory, so `plugin` versus `attach` is a configuration decision rather
@@ -820,11 +829,84 @@ the development machine, outside this repository: it drives ePHPm, Volucer, the 
 
 | Lives here | Lives in Volucer |
 |---|---|
-| the PHP/Zend C shim and its Rust wrapper | the plugin manifest contract |
+| the PHP/Zend C shim and its Rust wrapper | the plugin manifest contract (`Manifest`, discovery, package verification) |
 | the loadable `volucer_php` module and its C ABI | the module loader and the ABI header |
-| the PHP engine build and SDK pinning | plugin discovery and capability negotiation || `volucer-php-host` | the language protocol |
-| PHP conformance and benchmark suites | the `plugin` backend and its supervision |
-| the PHP version matrix and packaging | routing, TLS, static files, telemetry |
+| the PHP engine build and SDK pinning | plugin discovery and capability negotiation |
+| `volucer-php-host` | the language protocol |
+| PHP conformance and benchmark suites | the `embedded_language` backend and its supervision |
+| the PHP version matrix and **package assembly** | routing, TLS, static files, telemetry |
+
+The manifest moved into Volucer in this change, for the reason `volucer-module` already lived there:
+a manifest is a **promise the host enforces**, so the type that holds it belongs on the side that
+refuses the mismatch. `crates/volucer-plugin` here now re-exports those types rather than defining
+them, which is what keeps one definition and one owner.
+
+## Packaging
+
+A package is one directory per PHP version and target. `cargo run -p volucer-php-module --example
+package -- <out-dir>` assembles it and writes the manifest from the build, then verifies what it
+produced — a package that does not describe itself is a build failure rather than something an
+operator finds later.
+
+```text
+php-8.5.13/
+  plugin.toml          written by the packaging step, never hand-written
+  volucer_php.so       the module: module = "volucer_php.so"
+  libphp.so            the engine, BESIDE the module — see below
+  ext/                 extension_dir, if the package declares one
+  php.ini              optional
+```
+
+**The engine must sit beside the module, and that is not a style choice.** The module is linked with
+an rpath of `$ORIGIN` (`@loader_path` on macOS), so the loader looks for the engine in the module's own
+directory and nowhere else. A package that put the engine one directory down works on the machine that
+built it — where the SDK also put the engine on `PATH` — and fails on every other with a message about
+a missing library rather than about a broken package.
+
+Windows needed a second fix for the same reason. `LoadLibraryExW(path, NULL, 0)` resolves a DLL's
+dependencies against the **process** search order and *not* against the DLL's own directory, so the
+same "works on the build machine" failure applied even with the engine in the right place. Measured:
+`php8ts.dll` beside the module in a directory off `PATH` failed with `ERROR_MOD_NOT_FOUND`, and
+`LOAD_WITH_ALTERED_SEARCH_PATH` fixes it. `volucer-module`'s loader now passes that flag, and the
+suite passes with **no PHP directory on `PATH` at all**.
+
+### Emitting the manifest rather than writing it
+
+Every number in it is a fact about a specific build, and each has a way of being wrong when written by
+hand:
+
+| Field | Where it comes from | What a hand-written one gets wrong |
+|---|---|---|
+| `runtime` | `main/php_version.h` | a package built against a different tree claims the wrong interpreter |
+| `zend_module_api` | `Zend/zend_modules.h` | extensions compiled for one API load against another |
+| `module` | the artifact that was built | the file name differs per platform |
+| engine closure | the tree's own `deplister`, else the sibling DLLs | copying only the engine fails off the build machine |
+
+`volucer-php-sdk`'s `Sdk::module_api` reads the header, so the packaging step cannot disagree with
+the compiler that built the module.
+
+### Verifying a package
+
+```text
+cargo run -p volucer-module --example verify-package -- /opt/volucer/plugins/php-8.5.13
+```
+
+Exit code 1 when the package is inconsistent. `volucer check` runs the same code and **fails the
+check** rather than warning: every other preflight finding is a legitimate intermediate state, and a
+package whose manifest disagrees with its own binary is not.
+
+What it compares, and why each one needs the loaded module:
+
+- the module actually opens — a module that cannot be loaded is a finding, not an absence of one [^3];
+- `runtime` against what the module reports from `vm_identity`;
+- `zend_module_api` against the module's own number;
+- `language` against the module's own;
+- the engine's presence beside the module;
+- the file at `module` is a shared object rather than a text file with the right name.
+
+[^3]: This was a real bug in the first version: a failed load returned early and reported only the
+engine check, so a package whose module failed for any *other* reason came back "consistent". Caught
+by verifying a package whose engine closure was incomplete.
 
 The ABI header (`crates/volucer-php-module/shim/volucer_php_module.h`) is the shared artifact, and it
 is deliberately the *only* one: a host that includes it needs no PHP headers, no PHP libraries and no
@@ -833,6 +915,13 @@ matching compiler.
 The plugin depends on published, versioned protocol crates. A plugin release pins the protocol
 version it was built against and is tested against the oldest and newest Volucer it claims to
 support.
+
+**One release step is outstanding.** `volucer-module` resolves by path until Volucer tags `v0.9.0`;
+`v0.8.0` predates the crate, so there is no version to pin. The previous arrangement was a `[patch]`
+over a `tag = "v0.9.0"` dependency, which could only ever resolve from a stale `Cargo.lock` — a fresh
+checkout failed with `failed to find tag v0.9.0`. Once the tag exists, change the entry in the
+workspace manifest to a `tag` pin and delete the comment there.
+
 
 ## License
 
