@@ -331,6 +331,89 @@ fn a_request_body_crosses_without_a_copy_surviving_it() {
 }
 
 #[test]
+fn every_server_entry_reaches_the_interpreter_intact() {
+    // **The test the arena change needs.** The view now packs names and values into one buffer with a
+    // terminator after each, because the ABI carries lengths but the interpreter reads C strings. A
+    // packing mistake would truncate a value at a byte it should have kept, so this asserts every entry
+    // arrives with its exact content — including one long enough to span any plausible inline buffer and
+    // one whose value contains spaces and punctuation.
+    let module = require_engine!("every_server_entry_reaches_the_interpreter_intact");
+    let _attached = attach(module);
+
+    let dir = scratch("server");
+    let script = dir.join("server.php");
+    std::fs::write(
+        &script,
+        "<?php\nheader('Content-Type: text/plain');\n\
+         foreach (['VOLUCER_A', 'VOLUCER_B', 'VOLUCER_C', 'VOLUCER_D'] as $name) {\n\
+             echo $name, '=', $_SERVER[$name] ?? '<missing>', \"\\n\";\n\
+         }\n",
+    )
+    .unwrap();
+
+    let long = "x".repeat(300);
+    let view = RequestView::builder()
+        .method("GET")
+        .uri("/server")
+        .script(&script.to_string_lossy())
+        .server("REQUEST_METHOD", "GET")
+        .server("SCRIPT_FILENAME", &script.to_string_lossy())
+        .server("VOLUCER_A", "short")
+        .server(
+            "VOLUCER_B",
+            "with spaces and: punctuation, commas; and more",
+        )
+        .server("VOLUCER_C", &long)
+        .server("VOLUCER_D", "")
+        .build()
+        .expect("the request has no NUL");
+
+    let mut raw = abi::AbiResponse::default();
+    // SAFETY: `view` is alive for the whole call, and `raw` is a valid, zeroed response.
+    let rc = unsafe { (module.functions().execute)(view.as_raw(), &mut raw) };
+    assert_eq!(rc, abi::OK, "vm_execute: {}", module.last_error());
+    // SAFETY: `execute` filled `raw`, and this is the only place it is freed.
+    let response = unsafe { ResponseView::take(module.functions(), &mut raw) };
+
+    let body = String::from_utf8_lossy(&response.body);
+    // Compared as **whole lines**, not by `contains`, and that distinction is the point: a length error
+    // truncates a value while leaving the prefix that `contains` would happily find. Verified by
+    // shortening every reported value length by one, which fails below with `"VOLUCER_A=shor"`.
+    //
+    // The terminators in the arena are **not** what this catches, and the test was checked for that too:
+    // removing them entirely still passes, because every consumer here reads a name or value by the
+    // length beside it and makes its own `CString` before PHP sees it. They are kept because that is the
+    // contract a C reader expects, not because this suite depends on them.
+    let lines: Vec<&str> = body.lines().collect();
+    let expected = [
+        "VOLUCER_A=short",
+        "VOLUCER_B=with spaces and: punctuation, commas; and more",
+    ];
+    for (index, want) in expected.iter().enumerate() {
+        assert_eq!(
+            lines.get(index).copied(),
+            Some(*want),
+            "line {index} must be exactly {want:?}; a value one byte short means the length beside \
+             it disagrees with the bytes in the arena. Body was {body:?}"
+        );
+    }
+    assert_eq!(
+        lines.get(2).copied(),
+        Some(format!("VOLUCER_C={long}").as_str()),
+        "a 300-byte value must arrive whole and alone on its line. Body was {} bytes",
+        body.len()
+    );
+    assert_eq!(
+        lines.get(3).copied(),
+        Some("VOLUCER_D="),
+        "an empty value must arrive as an empty string, not as absent and not merged into the \
+         previous value. Body was {body:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn exit_is_an_outcome_rather_than_an_error() {
     let module = require_engine!("exit_is_an_outcome_rather_than_an_error");
     let _attached = attach(module);
