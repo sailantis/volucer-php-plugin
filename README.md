@@ -623,30 +623,80 @@ The measurement that exposed it needed no code: vary only `[server] threads`, le
 A backend that answers asynchronously cannot care how many runtime threads exist. Throughput almost
 exactly proportional to that number *is* the bug.
 
-### The corrected measurement
+### The corrected measurement, and the two settings that matter
 
-Same rig, same page, same build, the fix as the only variable:
+Same rig, same page, same build, Volucer's dispatch fix as the only variable:
 
 | | rps @c=32 | rps @c=64 | rps @c=128 | p50 @c=64 |
 |---|---:|---:|---:|---:|
 | ePHPm `per_request`, nothing in front | 42,207 | 45,694 | 45,620 | 1.27 ms |
 | → ePHPm through `upstream` (one hop) | 25,656 | 31,344 | 32,954 | 1.93 ms |
-| → this module (no hop) | **29,418** | **31,931** | **32,655** | 1.87 ms |
+| → this module, defaults | **29,418** | **31,931** | **32,655** | 1.87 ms |
 
-This module is now **1.15, 1.02 and 0.995** of the hop it removes. Isolating just this module's arm,
-three interleaved rounds that all agreed:
+That alone put this module ahead of the hop it removes. **But the defaults are not what this module
+should be run at**, and both settings that matter are off out of the box:
 
-| | c=32 | c=128 | p50 @c=128 |
+**OPcache.** It is compiled into the SDK we build — `accel_activate` is present in `libphp.so` — but
+nothing enables it, so every request recompiled and re-executed its script from source. The profile
+made it obvious:
+
+| | rps @c=128 | `execute_ex` in the profile |
+|---|---:|---|
+| no `ini` | 37,057 | **9.40%** — the single largest entry |
+| OPcache + JIT | **38,513** | **absent** |
+
+`execute_ex` is the PHP VM's interpreter loop. Its presence at 9.4% and its disappearance is the
+difference between interpreting the script and running compiled code. Worth ~5% on the page measured
+here; more on a heavier application, because there is more code to compile. `validate_timestamps=0`
+belongs to the same recommendation: with it on, every request still `stat`s the file it is about to
+serve.
+
+**Lanes.** More is monotonically worse. With OPcache on, on a 6-core pin:
+
+| lanes | rps @c=32 | rps @c=128 |
+|---|---:|---:|
+| 4 | **35,938** | **38,536** |
+| 6 | 31,022 | 35,236 |
+| 8 | 30,696 | 34,085 |
+| 12 | 30,764 | 33,769 |
+
+A lane is not the only thing running — the front-end's runtime threads share the same cores — and each
+lane carries an interpreter's per-request memory arenas. Half the usable core count is the measured
+recommendation.
+
+```toml
+[backends.app]
+kind = "embedded_language"
+module = "/opt/volucer/plugins/php-8.5/volucer_php.so"
+lanes = 4
+request_timeout_ms = 30000
+ini = """
+opcache.enable=1
+opcache.memory_consumption=512
+opcache.interned_strings_buffer=32
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=0
+opcache.jit=function
+opcache.jit_buffer_size=64M
+"""
+```
+
+Volucer's `check` warns about both, so a deployment that leaves them off is told what it is paying.
+
+### Where that leaves it
+
+Interleaved against ePHPm `per_request` on the same host, three rounds, same session:
+
+| | ePHPm | this module | ratio |
 |---|---:|---:|---:|
-| before the fix | 22,403 | 22,782 | 5.52 ms |
-| after the fix | 29,611 | 32,765 | 3.74 ms |
+| c=32 | 42,947 | 36,991 | 0.86 |
+| c=128 | 44,145 | 38,571 | 0.87 |
+| p99 @c=32 | 2.56 ms | **1.41 ms** | 0.55 |
 
-**+32% at c=32, +44% at c=128, p50 down 32%, p99 down 34%.**
-
-Absolute rates differ between the two runs above (ePHPm alone: 83k against 45k) with no change to
-either binary, so only ratios from an interleaved run are comparable. The harness names its binary
-explicitly for the same reason: an exported `VOLUCER` pointing at a build that predated this backend
-silently turned a three-arm run into a two-arm one.
+29.3k to 37.0k at c=32 is a 26% gain from configuration alone, and p99 at c=32 is 45% lower than
+ePHPm's. The remaining ~13% is per-request PHP work plus Volucer's dispatch — the profile now has the
+same shape as ePHPm's, which is the evidence that it is a difference in volume rather than a missing
+mechanism.
 
 ### The module is fast; the numbers say so directly
 
