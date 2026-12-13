@@ -7,7 +7,7 @@ on:
 
 jobs:
   list:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Toolsets
         shell: pwsh
@@ -18,3 +18,4 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           "install: $(& $vswhere -latest -products * -property installationVersion)"
           "display: $(& $vswhere -latest -products * -property catalog_productDisplayVersion)"
+
