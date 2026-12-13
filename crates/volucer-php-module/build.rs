@@ -12,7 +12,7 @@
 //! 1. **A Rust `cdylib` exports only its own `#[no_mangle]` items.** A statically linked C object's
 //!    symbols never reach the dynamic symbol table: `nm -D --defined-only` reported exactly one
 //!    export, and the same held on Windows. A PHP extension loaded into that process cannot resolve
-//!    `_emalloc_80`, so `extension=` and `dl()` fail â€” or, worse, the process aborts at load time.
+//!    `_emalloc_80`, so `extension=` and `dl()` fail — or, worse, the process aborts at load time.
 //! 2. **`--export-dynamic` does not fix it.** rustc also passes a `local: *` version script for
 //!    `cdylib`, which wins. A second version script re-exporting everything works with rust-lld but
 //!    **fails on GNU ld** (`anonymous version tag cannot be combined with other version tags`), so it
@@ -23,7 +23,7 @@
 //!    `undefined symbol: engine_value`, `RTLD_GLOBAL` succeeds.
 //!
 //! So a static SDK is refused here. That is the opposite of the decision in `volucer-php-ffi`, whose
-//! *executable* host wants a static engine â€” an executable exports symbols when told to, a shared
+//! *executable* host wants a static engine — an executable exports symbols when told to, a shared
 //! object's export table is already fixed. Same engine, different container, different answer.
 //!
 //! # Stub mode
@@ -133,7 +133,32 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
     // *static* archives — `shared_flag` is deprecated and does nothing. A PHP extension is a shared
     // object, so the two steps are separate: one object file, then a link that names the engine's import
     // library so the extension resolves Zend symbols against the engine rather than bundling them.
+    //
+    // **The linker version is pinned to the engine's, and that is not cosmetic.** PHP reads
+    // MajorLinkerVersion/MinorLinkerVersion from a module's PE header (`win32/winutil.c`,
+    // `php_win32_image_compatible`) and refuses a module linked with a *newer* toolset than the core,
+    // because VS 2015-2022 are forward compatible only. An image whose default toolset is newer than
+    // the engine's therefore produces an extension that cannot load at all — measured as
+    // "Can't load module ... as it's linked with 14.52, but the core is linked with 14.44".
+    //
+    // So the toolset directory is chosen by reading the engine's own PE header rather than by taking
+    // whatever `cc` defaults to, which also keeps the fixture correct on whichever runner image is in
+    // use instead of pinning the workflow to one.
+    let engine_toolset = sdk
+        .engine_dll
+        .as_deref()
+        .and_then(|dll| pe_linker_version(dll).map(|(major, minor, _)| (major, minor)));
+    let toolset = engine_toolset.and_then(|(major, minor)| matching_msvc_toolset(major, minor));
+    if let Some(version) = &toolset {
+        println!(
+            "cargo::warning=extension-crash fixture pinned to MSVC {version} by the engine's linker version"
+        );
+    }
+
     let mut build = cc::Build::new();
+    if let Some(version) = &toolset {
+        build.env("VCToolsVersion", version);
+    }
     build
         .file(&source)
         .out_dir(&out_dir)
@@ -273,4 +298,76 @@ fn finish(
             "cargo::warning=the extension-crash fixture could not be linked ({err}); the suite will skip"
         ),
     }
+}
+
+/// The `(major, minor, linker_minor_times_10)` from a PE image's optional header.
+///
+/// Read directly rather than by asking a tool: this is the same field PHP reads before it will load an
+/// extension, and a build script that guesses at it produces an artifact the engine silently refuses.
+/// Returns `None` for a file that is not a PE image, which is not an error — a Unix SDK has no such
+/// header, and the caller then leaves `cc` to its default.
+fn pe_linker_version(path: &std::path::Path) -> Option<(u16, u16, u16)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let coff = bytes.get(lfanew..lfanew + 4)?;
+    if coff != b"PE\0\0" {
+        return None;
+    }
+    // COFF file header is 20 bytes; the optional header starts after it, and MajorLinkerVersion is at
+    // offset 2 within it.
+    let optional = lfanew + 4 + 20;
+    let major = u16::from(*bytes.get(optional + 2)?);
+    let minor = u16::from(*bytes.get(optional + 3)?);
+    Some((major, minor, minor))
+}
+
+/// The version directory name of an installed MSVC toolset at or below `major.minor`.
+///
+/// Returns the directory *name* (for example `14.44.35207`) rather than a path, because that is what
+/// `cc` can act on: it discovers MSVC through `find-msvc-tools`, which ignores `VCToolsInstallDir` and
+/// honours `VCToolsVersion`. Measured - the first attempt set the install directory and the runner still
+/// linked with 14.52.
+///
+/// PHP accepts a module linked with an *older or equal* toolset than the core, so the newest toolset not
+/// above the engine's is the best choice. `None` when none qualifies, in which case the build continues
+/// with the default and the suite reports the failure rather than hiding it.
+fn matching_msvc_toolset(major: u16, minor: u16) -> Option<String> {
+    let roots = [
+        r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
+        r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
+    ];
+    let mut candidates: Vec<((u16, u16), String)> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // Directory names are `<major>.<minor>.<build>`, for example `14.44.35207`.
+            let mut parts = name.split('.');
+            let (Some(dir_major), Some(dir_minor)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let (Ok(dir_major), Ok(dir_minor)) =
+                (dir_major.parse::<u16>(), dir_minor.parse::<u16>())
+            else {
+                continue;
+            };
+            if dir_major != major || dir_minor > minor {
+                continue;
+            }
+            if entry.path().join("bin/Hostx64/x64").is_dir() {
+                candidates.push(((dir_major, dir_minor), name.to_string()));
+            }
+        }
+    }
+    candidates.sort_by_key(|(version, _)| *version);
+    candidates.pop().map(|(_, name)| name)
 }
