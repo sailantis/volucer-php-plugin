@@ -291,6 +291,37 @@ impl<R: Read, W: Write> RuntimeChannel<R, W> {
         Ok(())
     }
 
+    /// Send one log line, as telemetry rather than as part of an answer.
+    ///
+    /// The client skips these while reading a body, so this cannot derail a response — which is the
+    /// reason PHP's error-log lines can be forwarded *before* the response without the client having
+    /// to know they are coming.
+    ///
+    /// Unsolicited: request id `0`, because a log line belongs to the connection rather than to a
+    /// request the client may already have finished.
+    ///
+    /// # Errors
+    ///
+    /// Any framing failure.
+    pub fn log(&mut self, line: &str) -> Result<()> {
+        let payload = crate::message::LogRecord {
+            // 3 is `INFO` in `tracing`'s numbering, which is what the field documents.
+            level: 3,
+            message: line.trim_end_matches('\n').to_string(),
+            target: Some("php".to_string()),
+        }
+        .encode()?;
+        let header = Header::new(
+            MessageType::Log,
+            crate::channel::UNSOLICITED,
+            &payload,
+            self.checksum,
+        );
+        write_frame(&mut self.writer, header, &payload)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
     /// The request id of the request being served.
     ///
     /// Set by [`Self::read_instruction`]; `0` before the first request, which is the unsolicited id

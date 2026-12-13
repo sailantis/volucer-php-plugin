@@ -8,8 +8,21 @@ license.workspace = true
 repository.workspace = true
 build = "build.rs"
 
+[features]
+# The isolated host: a TCP listener speaking the language protocol. Off by default because it is the
+# fallback path -- a direct-module deployment has no reason to link a listener.
+host = ["dep:volucer-language-protocol"]
+
+[[bin]]
+# Declared with the feature it needs, so `cargo build` without it neither builds nor attempts to
+# compile a binary whose only dependency is optional.
+name = "volucer-php-host"
+path = "src/bin/volucer-php-host.rs"
+required-features = ["host"]
+
 [dependencies]
 thiserror.workspace = true
+volucer-language-protocol = { workspace = true, optional = true }
 
 [build-dependencies]
 volucer-php-sdk = { version = "0.1.0", path = "../volucer-php-sdk" }

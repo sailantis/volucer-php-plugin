@@ -36,6 +36,15 @@ use std::path::Path;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
+/// The isolated host: serve PHP over the language protocol, in a process of its own.
+///
+/// Feature-gated because it is the *fallback* path, and a direct-module deployment has no reason to
+/// compile a TCP listener. The whole module is behind the gate rather than only its body: it names
+/// `volucer-language-protocol`, which is an optional dependency, so compiling it without the feature
+/// is the one combination that cannot work.
+#[cfg(feature = "host")]
+pub mod host;
+
 /// Whether the C shim and a PHP engine are linked into this build.
 pub const LINKED: bool = cfg!(php_linked);
 

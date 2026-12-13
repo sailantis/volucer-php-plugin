@@ -30,7 +30,7 @@ Volucer will talk to is the next piece.
 | `volucer-plugin` | A re-export of those types, so this repository has one dependency to name rather than a second definition |
 | `embedded_language` backend | Implemented in the Volucer repository against this module, in both `per_request` and `worker` modes |
 | Package assembly (`--example package`) | Implemented: writes the manifest from the SDK and verifies the result |
-| `volucer-php-host` executable | Not started |
+| `volucer-php-host` executable | Implemented: serves PHP over the language protocol, one process per worker, `--features host` |
 
 ## Crates
 
@@ -1121,6 +1121,49 @@ prove who produced the archive. Anyone who can replace the package can replace `
 needs a key and a trust decision that belongs to the deployment, and the installer says so rather than
 implying a guarantee it does not provide.
 
+### The isolated host: the other side of the crash-model trade
+
+The direct module is a function call because PHP shares the host's address space — and that is exactly
+why a fault in a native extension takes the server down. `volucer-php-host` buys the isolation back:
+the same engine, the same SAPI shim, in a process of its own, reached over the language protocol.
+
+```text
+volucer-php-host --listen 127.0.0.1:9042 \
+                 --ini "extension_dir=/opt/php/ext" \
+                 --script /srv/app/index.php
+```
+
+It is behind `--features host` rather than in the default build, because a direct-module deployment has
+no reason to compile a TCP listener. Both engine jobs build and test it, which is the only thing that
+makes the feature more than a file.
+
+What it shares with the fast path is everything that matters: `volucer-php-ffi`'s engine lifecycle, the
+C SAPI shim, the request lifecycle and bailout containment. Only the transport differs, deliberately —
+two implementations of "run a PHP request" would drift, and the one that drifted would be the one
+nobody exercises.
+
+What a supervisor gets:
+
+- **`ready` on stdout**, printed after the port is bound *and* the engine started. A script waits for
+  the line instead of sleeping, and the line is not printed by a worker that cannot serve.
+- **A drain**: `Drain` or `Recycle` ends the connection after the request in flight, and closing the
+  socket does the same.
+- **Restartability**: nothing is written outside the PHP process except where the application's own ini
+  says (session files), so a replacement can start immediately.
+
+Two decisions worth stating rather than discovering:
+
+- **One connection at a time.** The engine serves one request per thread, and this process has one
+  thread, so accepting a second connection concurrently would only queue it inside PHP instead of in the
+  kernel. The supervisor's answer to needing more concurrency is more processes.
+- **A request that could not start is one request's failure.** `fail` reports it and the loop continues,
+  because a client can legitimately ask for a script the host was not configured with, and that must not
+  cost the worker.
+
+`tests/host.rs` starts the real binary as a child and drives it through `LanguageChannel` — the client
+half Volucer uses, not a hand-written one, so what is proved is that the host answers *the frames this
+repository sends*. Verified by sabotage: removing `REQUEST_METHOD` from the `$_SERVER` entries fails
+the round-trip case with PHP's own warning in the message.
 The hash is hand-written ([`install.rs`](crates/volucer-plugin/src/install.rs)) rather than a `sha2`
 dependency, which is a deliberate trade: the crate has no hashing dependency and this is its only use.
 A hand-written SHA-256 is worth nothing without published vectors, so the FIPS 180-4 ones are in the

@@ -114,6 +114,13 @@ jobs:
         # opt-level, and a startup or shutdown defect is far more visible in the build that ships.
         run: cargo test --workspace --release
 
+      - name: Test the isolated host
+        # `host` is not in the default feature set, because a direct-module deployment has no reason
+        # to compile a TCP listener — so without this line nothing on CI builds the fallback at all,
+        # and a job for a path nobody compiles is a job that cannot fail. The suite starts the real
+        # binary as a child process and drives it through the protocol's own client half.
+        run: cargo test -p volucer-php-ffi --release --features host
+
       - name: The direct-load proof
         # The Phase 0 exit criterion, run as a program rather than as a test: it dlopen()s the module,
         # starts one engine, serves a GET and a POST, and stops. `direct_load` is the artifact that
@@ -226,6 +233,17 @@ jobs:
           VOLUCER_REQUIRE_PHP: "1"
         run: |
           cargo test --workspace --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Test the isolated host
+        # As on Linux: `host` is a feature rather than a default, so this is the only thing that
+        # builds the fallback on Windows. Its Windows-specific risk is real — the socket layer and
+        # the readiness pipe both differ — which is why this job runs it too rather than leaving it
+        # to the Linux job.
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        run: |
+          cargo test -p volucer-php-ffi --release --features host
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: The direct-load proof
