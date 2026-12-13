@@ -2,20 +2,21 @@
 resolver = "2"
 members = ["crates/*"]
 
-# **`volucer-module` resolves by path, and that is a visible statement rather than a convenience.**
+# **`volucer-module` resolves by tag, because the crate has a release now.**
 #
 # The crate moved into the Volucer repository, because a manifest and an ABI are promises the *host*
-# enforces, so the type that holds them belongs wherever the loader is. No release has been tagged
-# since (`v0.8.0` predates the crate), so there is no version to depend on yet.
+# enforces, so the type that holds them belongs wherever the loader is. Volucer `v0.9.0` is the first
+# release that contains it, so that is what this pins.
 #
-# This used to be a `[patch]` over a `tag = "v0.9.0"` dependency, and the consequence was invisible:
-# the tag did not exist, so the pin could only ever resolve from a **stale `Cargo.lock`**. A fresh
-# checkout failed with `failed to find tag v0.9.0`, and the local build worked only because the lock
-# happened to be older than the change. Found by adding a second dependent crate and watching it fail
-# on a clean resolve.
+# The history is worth keeping because both wrong answers were tried. First a `[patch]` over a
+# `tag = "v0.9.0"` dependency that did not exist: the pin then resolved only from a stale
+# `Cargo.lock`, and a fresh checkout failed with `failed to find tag v0.9.0`. Then a `path`
+# dependency, which was honest but unbuildable outside a checkout with the two repositories as
+# siblings — it could never work in CI. A tag that exists is the only spelling that is both.
 #
-# A path dependency is what the situation actually is. Once `v0.9.0` is tagged, change the entry in
-# `[workspace.dependencies]` to a `tag` pin and delete this comment; the README records the step.
+# Note the tag is not a workspace-wide bump: `volucer-module`'s own `Cargo.toml` declares
+# `version.workspace = true`, so it inherits the workspace version, which is why the pin can name a
+# version at all. When Volucer releases past 0.9, this line moves with it.
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -25,9 +26,9 @@ repository = "https://github.com/sailantis/volucer-php-plugin"
 
 [workspace.dependencies]
 volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
-# The host-side ABI: the loader, the manifest and the package verifier. By path until `v0.9.0` is
-# tagged — see the comment above the workspace table for why that is the honest spelling today.
-volucer-module = { path = "../volucer/crates/volucer-module" }
+# The host-side ABI: the loader, the manifest and the package verifier. By tag — see the comment above
+# the workspace table for why, and for the two arrangements that did not work.
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
 volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
 volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
 volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }

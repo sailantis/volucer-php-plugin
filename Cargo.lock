@@ -256,7 +256,8 @@ dependencies = [
 
 [[package]]
 name = "volucer-module"
-version = "0.8.0"
+version = "0.9.0"
+source = "git+https://github.com/sailantis/volucer?tag=v0.9.0#a365c3dc10d78a072da982e6df5cd36d250f8d90"
 dependencies = [
  "libloading",
  "serde",

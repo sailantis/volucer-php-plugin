@@ -189,7 +189,7 @@ makes the conformance test a statement about one release:
 
 ```toml
 [dev-dependencies]
-volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.8.0" }
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
 ```
 
 The split is deliberate and it is what keeps each CI self-contained: Volucer tests the loader against a
@@ -943,11 +943,19 @@ The plugin depends on published, versioned protocol crates. A plugin release pin
 version it was built against and is tested against the oldest and newest Volucer it claims to
 support.
 
-**One release step is outstanding.** `volucer-module` resolves by path until Volucer tags `v0.9.0`;
-`v0.8.0` predates the crate, so there is no version to pin. The previous arrangement was a `[patch]`
-over a `tag = "v0.9.0"` dependency, which could only ever resolve from a stale `Cargo.lock` — a fresh
-checkout failed with `failed to find tag v0.9.0`. Once the tag exists, change the entry in the
-workspace manifest to a `tag` pin and delete the comment there.
+**`volucer-module` resolves by tag.** It lives in the Volucer repository, because a manifest and an
+ABI are promises the *host* enforces, and `v0.9.0` is the first Volucer release that contains it. The
+workspace manifest pins that tag.
+
+Two earlier arrangements are worth knowing about, because both looked correct:
+
+- a `[patch]` over a `tag = "v0.9.0"` dependency for a tag that did not exist yet, which resolved
+  only from a stale `Cargo.lock` — a fresh checkout failed with `failed to find tag v0.9.0`;
+- a `path` dependency into a sibling checkout, which was honest about the situation but could never
+  build in CI, where no sibling repository exists.
+
+A tag that exists is the only spelling that is both truthful and buildable. When Volucer releases past
+0.9, the pin moves with it; nothing else in this workspace depends on the crate's version.
 
 
 ## License
