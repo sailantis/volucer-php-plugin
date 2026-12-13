@@ -594,6 +594,31 @@ owner thread so libtest's per-test threads can attach to it. That is what makes 
 that can see a startup defect affecting only the starting thread — which is exactly what the
 heap-corrupting bug was, and why it survived a green suite.
 
+### The crash model is tested, not just described
+
+The failure model above says an embedded engine is `mod_php`-like: an extension's abort or fault takes
+the process down, and the engine's bailout does not contain a `longjmp` from extension code. Those are
+design properties, and until `tests/extension_crash.rs` existed they were prose with no way to notice
+them changing.
+
+`tests/fixtures/volucer_probe.c` is a real PHP extension with one function per behaviour, compiled by
+`volucer-php-module`'s build script against the same SDK as the module — so "built for this engine" is
+true by construction rather than by a version check. Each case runs in a subprocess, because the
+observation *is* the exit status:
+
+| Case | What it proves |
+|---|---|
+| `volucer_probe_ok()` | control: the extension loads, is callable, and its output reaches the body |
+| `abort()` | an extension abort kills the process (`SIGABRT` / `0xC0000409`), not just the request |
+| null write | a fault kills the process (`SIGSEGV` / `0xC0000005`) |
+| `longjmp` | a jump from extension code is **not** turned into a catchable bailout |
+| undefined function | contrast: a real Zend bailout *is* contained and reported as a failure |
+| `emalloc` without free | memory an extension leaks is reclaimed at request shutdown |
+
+Verified that the suite can fail for the right reason: disabling `abort()` in the fixture fails exactly
+the abort case and nothing else. The `bailout` row is what gives the fatal rows their meaning — one
+contained, the others not, and the difference is the documented boundary rather than an accident.
+
 ### Why CI runs the engine twice, and one run is different
 
 The suites above skip when there is no PHP engine, so that a contributor with nothing installed gets a

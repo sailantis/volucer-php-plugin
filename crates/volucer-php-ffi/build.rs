@@ -64,6 +64,12 @@ fn main() {
         "cargo::rustc-env=VOLUCER_PHP_VERSION={}",
         sdk.header_version
     );
+    println!(
+        "cargo::rustc-env=VOLUCER_PHP_MODULE_API={}",
+        sdk.module_api
+            .map(|api| api.to_string())
+            .unwrap_or_default()
+    );
 }
 
 fn compile_shim(sdk: &Sdk) {

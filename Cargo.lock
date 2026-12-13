@@ -278,6 +278,7 @@ dependencies = [
 name = "volucer-php-module"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libloading",
  "volucer-module",
  "volucer-php-ffi",

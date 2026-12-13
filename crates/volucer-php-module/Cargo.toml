@@ -19,6 +19,9 @@ volucer-php-ffi = { workspace = true }
 
 [build-dependencies]
 volucer-php-sdk = { workspace = true }
+# The extension-crash fixture is a real PHP extension, compiled by the build script so it is built
+# against the same SDK the module was, with cargo's build-script environment available.
+cc = "1"
 
 [dev-dependencies]
 libloading = "0.8"
