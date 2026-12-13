@@ -178,12 +178,11 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
 
     // PHP resolves `extension=volucer_probe` to a platform-specific file name, and the two platforms
     // disagree: Windows wants `php_<name>.dll`, Unix wants plain `<name>.so` with no `lib` or `php_`
-    // prefix. Measured — the first version wrote `libphp_volucer_probe.so` on Linux and the engine
-    // reported "Unable to load dynamic library 'volucer_probe'", listing the two names it had tried.
+    // prefix, on macOS as well. Measured — the first version wrote `libphp_volucer_probe.so` on Linux
+    // and the engine reported "Unable to load dynamic library 'volucer_probe'", listing the two names
+    // it had tried.
     let output = if cfg!(windows) {
         out_dir.join("php_volucer_probe.dll")
-    } else if cfg!(target_os = "macos") {
-        out_dir.join("volucer_probe.so")
     } else {
         out_dir.join("volucer_probe.so")
     };
