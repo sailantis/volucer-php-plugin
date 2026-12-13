@@ -1,0 +1,128 @@
+name: PHP engine
+
+# The suites in this workspace skip when there is no PHP engine, so that a contributor with nothing
+# installed gets a green run. `ci.yml` therefore never links PHP — and for a long time that meant every
+# engine suite skipped on every push, silently. A heap-corrupting startup bug lived in the shim with a
+# green build the whole time, and it was only found by running the suite by hand.
+#
+# This workflow is the other half: it runs the *same* tests with an engine linked, and sets
+# `VOLUCER_REQUIRE_PHP=1` so a skip fails instead of passing. That is the difference between "all 15
+# passed" and "all 15 returned early", which the ordinary output cannot express.
+#
+# **Why it does not run on `pull_request`.** This repository is public, and GitHub's own guidance is
+# not to attach self-hosted runners to public repositories: a pull request from a fork can run
+# arbitrary code on the runner. Restricting the trigger to `push` on `main` and manual dispatch means
+# fork code never reaches the machine, and every merge is still verified. If untrusted PRs ever need
+# this coverage, make the repository private first — that is the trade, and it is deliberate rather
+# than an omission.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Any skip in this workflow is a failure. See `volucer_php_ffi::require_engine_or_skip`.
+  VOLUCER_REQUIRE_PHP: "1"
+  PHP_VERSION: "8.5.13"
+  # A shared embed SDK serves both crates. `volucer-php-ffi` prefers a static engine for a
+  # self-contained executable, but it links a shared one without complaint, and
+  # `volucer-php-module` *requires* shared (a cdylib cannot re-export a static engine's symbols), so
+  # shared is the one build that covers the whole workspace.
+  PHP_SDK_DIR: ${{ github.workspace }}/.php-sdk
+
+jobs:
+  engine:
+    name: Real engine (${{ matrix.php }})
+    # `php` is a custom label: the runner has to have a PHP source tree and the -dev packages that
+    # `scripts/build-php-sdk.sh` checks for. Keeping it out of the default label set stops this job
+    # landing on a runner that cannot build one.
+    runs-on: [self-hosted, linux, x64, php]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.5.13"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        # `rust-version` is 1.88 in the workspace manifest, and a self-hosted runner's default
+        # toolchain may be older. `dtolnay/rust-toolchain` is not used here because this runner is
+        # not assumed to have network access to the action marketplace beyond what checkout needs;
+        # rustup is.
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+
+      - name: Locate the PHP source tree
+        id: src
+        run: |
+          set -euo pipefail
+          # The runner keeps release tarballs unpacked under one root so this job does not download
+          # PHP on every merge. An operator sets PHP_SRC_ROOT once; the fallback is a conventional
+          # path beside the runner's work directory.
+          root="${PHP_SRC_ROOT:-$HOME/php-src}"
+          src="$root/php-${{ matrix.php }}"
+          if [ ! -f "$src/configure" ]; then
+            echo "::error::no PHP source at $src. Unpack the php-${{ matrix.php }} release tarball there, \
+          or set PHP_SRC_ROOT. This job does not download PHP: it runs on a machine that already has \
+          the -dev packages the SDK build needs."
+            exit 1
+          fi
+          echo "src=$src" >> "$GITHUB_OUTPUT"
+          echo "PHP source: $src"
+
+      - name: Build the embed SDK
+        id: sdk
+        run: |
+          set -euo pipefail
+          # Keyed on the PHP version, so a rebuilt engine is reused rather than recompiled per push.
+          dest="$PHP_SDK_DIR/${{ matrix.php }}"
+          if [ -f "$dest/lib/libphp.so" ] && [ -f "$dest/include/main/php_config.h" ]; then
+            echo "SDK already present at $dest"
+          else
+            # The build script configures and makes in the *source* tree, so a second run against a
+            # tree that has already been configured is not clean. Build into a copy.
+            work="$(mktemp -d)"
+            trap 'rm -rf "$work"' EXIT
+            cp -a "${{ steps.src.outputs.src }}" "$work/php"
+            mkdir -p "$(dirname "$dest")"
+            ./scripts/build-php-sdk.sh "$work/php" "$dest" shared
+          fi
+          # The two facts the rest of this workflow depends on, asserted rather than assumed.
+          grep -q '^#define ZTS 1' "$dest/include/main/php_config.h"
+          test -f "$dest/lib/libphp.so"
+          echo "sdk=$dest" >> "$GITHUB_OUTPUT"
+          echo "PHP_SDK_PATH=$dest" >> "$GITHUB_ENV"
+
+      - name: Build, with the engine linked
+        run: |
+          set -euo pipefail
+          # `--lib` first and explicitly: the module's cdylib is what the abi/conformance/worker/stop
+          # suites load, and building only `--example` does not relink it.
+          cargo build -p volucer-php-module --release --lib
+          cargo build --workspace --release --all-targets
+
+      - name: Test
+        # `--release` is not only speed: the shim is C compiled by `cc`, which follows the profile's
+        # opt-level, and a shutdown or startup defect is far more visible in the build that ships.
+        run: cargo test --workspace --release
+
+      - name: The direct-load proof
+        # The Phase 0 exit criterion, run as a program rather than as a test: it dlopen()s the module,
+        # starts one engine, serves a GET and a POST, and stops. `direct_load` was the artifact that
+        # exposed the startup bug; keeping it in CI is what keeps it from coming back unnoticed.
+        run: cargo run -p volucer-php-module --release --example direct_load
+
+      - name: Report what the engine actually was
+        # A run that passed against a stub or an unexpected version should not look like a real pass.
+        run: |
+          set -euo pipefail
+          cargo run -p volucer-php-ffi --release --example extensions 2>&1 | tail -20 || true
+          php -v 2>/dev/null | head -2 || true

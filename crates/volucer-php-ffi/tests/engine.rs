@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use volucer_php_ffi::{Engine, Error, Outcome, Request, Response, LINKED};
+use volucer_php_ffi::{require_engine_or_skip, Engine, Error, Outcome, Request, Response, LINKED};
 
 /// The process-wide engine, started by the first test that needs it and never stopped.
 ///
@@ -69,6 +69,9 @@ fn run(name: &str, source: &str) -> Option<Response> {
             matches!(Engine::start(), Err(Error::NoEngine)),
             "a build without PHP must report NoEngine rather than claiming to work"
         );
+        // The assertion above is the stub contract; this is the *run*, and a job that requires an
+        // engine must not treat its absence as a pass.
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return None;
     }
 
@@ -259,6 +262,7 @@ throw new RuntimeException("boom");
 #[test]
 fn request_data_reaches_php() {
     if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
 
@@ -317,6 +321,7 @@ fn a_request_on_one_thread_does_not_see_another_threads_state() {
     // The point of ZTS. Each thread sets a global, waits long enough for the others to interleave,
     // and reads it back; a shared executor would show another thread's value.
     if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
     assert!(
@@ -376,6 +381,7 @@ echo $GLOBALS['who'];
 #[test]
 fn a_timeout_becomes_a_500_and_is_not_mistaken_for_a_bailout() {
     if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
 
@@ -429,6 +435,7 @@ fn a_thread_serves_another_request_afterwards() {
 #[test]
 fn a_second_engine_is_refused() {
     if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
     // Force the shared engine to exist first, so this is the real check rather than a race with
@@ -444,6 +451,7 @@ fn a_second_engine_is_refused() {
 #[test]
 fn the_engine_reports_its_identity() {
     if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
     assert!(

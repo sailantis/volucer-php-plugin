@@ -34,6 +34,7 @@ fn skip_reason() -> Option<String> {
 macro_rules! require_engine {
     ($name:literal) => {
         if let Some(reason) = skip_reason() {
+            volucer_php_ffi::require_engine_or_skip(&reason);
             eprintln!("skip {}: {reason}", $name);
             return;
         }

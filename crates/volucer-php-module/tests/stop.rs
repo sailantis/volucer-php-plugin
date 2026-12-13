@@ -97,9 +97,10 @@ fn starting_a_request_and_stopping_does_not_abort_the_process() {
     }
 
     let Some(module) = module_path() else {
-        eprintln!(
-            "skipped: no module was built beside the test binary (build -p volucer-php-module with an SDK)"
-        );
+        let reason =
+            "no module was built beside the test binary (build -p volucer-php-module with an SDK)";
+        volucer_php_ffi::require_engine_or_skip(reason);
+        eprintln!("skipped: {reason}");
         return;
     };
 

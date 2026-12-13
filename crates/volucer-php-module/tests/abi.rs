@@ -371,6 +371,9 @@ fn scratch(test: &str) -> PathBuf {
 macro_rules! require_engine {
     ($module:expr, $test:literal) => {
         if !$module.has_engine() {
+            volucer_php_ffi::require_engine_or_skip(
+                "this module was built without a PHP engine (set PHP_SDK_PATH to a shared SDK)",
+            );
             eprintln!(
                 "skip {}: this module was built without a PHP engine (set PHP_SDK_PATH to a shared SDK)",
                 $test

@@ -39,6 +39,43 @@ use std::sync::{Mutex, OnceLock};
 /// Whether the C shim and a PHP engine are linked into this build.
 pub const LINKED: bool = cfg!(php_linked);
 
+/// Refuse to skip this test silently when the environment says the engine must be present.
+///
+/// The suites in this workspace skip instead of failing when there is no engine: a contributor with
+/// no PHP should get a green run, and an `#[ignore]`d test would be invisible while a skip says why.
+/// That is the right default. It also means an entire suite can report `ok` while executing nothing,
+/// and the difference between "all 15 passed" and "all 15 returned early" is invisible in the output.
+///
+/// This was not hypothetical. CI carried the comment *"No job here links PHP"*, so every engine suite
+/// skipped on every push, and a heap-corrupting startup bug lived in the shim with a green build the
+/// whole time.
+///
+/// So a job that means to exercise the engine sets `VOLUCER_REQUIRE_PHP=1`, and any skip in that job
+/// fails instead. Call this from the skip path, immediately before returning:
+///
+/// ```ignore
+/// if !LINKED {
+///     volucer_php_ffi::require_engine_or_skip("this build has no PHP engine");
+///     return;
+/// }
+/// ```
+///
+/// It only *reads* the environment, so an ordinary run is unaffected.
+///
+/// # Panics
+///
+/// When `VOLUCER_REQUIRE_PHP` is set to anything but `0`, `false` or the empty string.
+pub fn require_engine_or_skip(reason: &str) {
+    let required = std::env::var("VOLUCER_REQUIRE_PHP")
+        .map(|value| !matches!(value.trim(), "" | "0" | "false"))
+        .unwrap_or(false);
+    assert!(
+        !required,
+        "VOLUCER_REQUIRE_PHP is set, so this test must exercise a real PHP engine rather than skip: \
+         {reason}"
+    );
+}
+
 /// What a request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {

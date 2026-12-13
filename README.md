@@ -580,6 +580,34 @@ unexercised — it corrupted the heap on Windows and **no test could fail**. Thi
 start → request → detach → stop in a subprocess and asserts a normal exit, so an abort during shutdown
 is observable rather than fatal to the suite.
 
+It is also the **only** suite that runs a request on the thread that started the engine. `engine.rs`
+runs on libtest's threads, and `abi.rs` and `conformance.rs` deliberately hand the engine to a parked
+owner thread so libtest's per-test threads can attach to it. That is what makes `stop.rs` the suite
+that can see a startup defect affecting only the starting thread — which is exactly what the
+heap-corrupting bug was, and why it survived a green suite.
+
+### Why CI runs the engine twice, and one run is different
+
+The suites above skip when there is no PHP engine, so that a contributor with nothing installed gets a
+green run. The cost of that kindness is that a fully skipped run and a fully executed run both report
+`ok`, indistinguishably. `ci.yml` never links PHP, so for a long time every one of these suites
+skipped on every push.
+
+`.github/workflows/php-engine.yml` is the other half. It links a real engine, and it sets
+`VOLUCER_REQUIRE_PHP=1`, which turns any skip into a failure via
+`volucer_php_ffi::require_engine_or_skip` — so `0 passed; 15 failed` replaces the misleading
+`15 passed` when the engine is missing. It runs on a self-hosted Linux runner (label `php`, with the
+source tree under `PHP_SRC_ROOT`) and **only on `push` to `main` and manual dispatch**: this repository
+is public, and a self-hosted runner reachable from a fork pull request would run untrusted code.
+
+Two limits are worth stating rather than discovering:
+
+- **Linux only.** The startup bug this replaced was found on Windows, and no scheduled job exercises
+  Windows with an engine. `cargo test` on Windows still skips every engine suite, so a Windows-only
+  regression stays invisible until someone runs it by hand.
+- **One PHP version.** The matrix builds `8.5.13`. Side-by-side versions are the point of the packaging
+  phase, which is what will widen it.
+
 The module's own suite in `crates/volucer-php-module/tests/abi.rs` is 14 cases that go through a real
 `dlopen`, because the contract under test *is* the C ABI:
 

@@ -142,6 +142,7 @@ macro_rules! require_engine {
         match started_module() {
             Ok(module) => module,
             Err(reason) => {
+                volucer_php_ffi::require_engine_or_skip(&reason);
                 eprintln!("skip {}: {reason}", $name);
                 return;
             }
