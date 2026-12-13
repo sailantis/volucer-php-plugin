@@ -996,30 +996,53 @@ per lane** inside one resident request and loops over requests instead - the `mo
 to a framework.
 
 The numbers below are the same rig, the same application, the same PHP 8.5.13 build, `wrk` 10s,
-interleaved, two rounds each:
+interleaved, three rounds each, re-run on 2026-12-13 against Volucer `e01282f` and module
+`0952779`. Every row is the mean of its three rounds; round-to-round spread was 0.4–5.9%:
 
-| | N | c=32 | c=128 | p50 @c=128 |
-|---|---:|---:|---:|---:|
-| ePHPm `per_request` | 8 | 43,187 | 44,219 | 2.81 ms |
-| ePHPm `worker` | 8 | 90,407 | 105,001 | 1.16 ms |
-| this module, `per_request` | 8 | 29,664 | 33,268 | 3.66 ms |
-| **this module, `worker`** | 8 | 83,673 | **115,717** | **1.02 ms** |
-| ePHPm `per_request` | 12 | 42,405 | 45,176 | 2.70 ms |
-| ePHPm `worker` | 12 | 88,772 | 109,680 | 1.09 ms |
-| this module, `per_request` | 12 | 29,465 | 33,388 | 3.62 ms |
-| **this module, `worker`** | 12 | 77,013 | 106,701 | 1.09 ms |
+| | N | c=32 | c=128 | p50 @c=128 | p99 @c=32 |
+|---|---:|---:|---:|---:|---:|
+| ePHPm `per_request` | 8 | 43,334 | 43,995 | 2.83 ms | 2.53 ms |
+| ePHPm `worker` | 8 | 90,543 | 104,648 | 1.16 ms | 1.18 ms |
+| this module, `per_request` | 8 | 30,435 | 34,417 | 3.60 ms | 2.12 ms |
+| **this module, `worker`** | 8 | **97,067** | **118,474** | **1.06 ms** | **0.58 ms** |
+| ePHPm `per_request` | 12 | 41,799 | 45,371 | 2.69 ms | 2.45 ms |
+| ePHPm `worker` | 12 | 89,367 | 109,104 | 1.09 ms | 1.31 ms |
+| this module, `per_request` | 12 | 30,500 | 33,854 | 3.63 ms | 2.38 ms |
+| **this module, `worker`** | 12 | **93,676** | **113,405** | **1.10 ms** | **0.63 ms** |
 
 Concurrency is matched within every row pair, and that is the point: a lane and a thread are both
-one concurrent interpreter, so `N` means the same thing on both sides. Two rounds each, mean shown.
+one concurrent interpreter, so `N` means the same thing on both sides.
 
 **Worker mode beats `per_request` in both stacks at every concurrency measured.** ePHPm gains 2.1x
-and 2.4x from the mode; this module gains 2.8x and 3.5x. That is the only ordering that is physically
-allowed, because a resident worker does strictly less work per request.
+and 2.4x from the mode; this module gains 3.2x and 3.4x. That is the only ordering that is
+physically allowed, because a resident worker does strictly less work per request.
 
-Worker to worker, across the whole sweep: 0.93x and 1.10x at N=8, 0.87x and 0.97x at N=12 - ahead at
-c=128 with N=8, level at N=12, behind at c=32. p50 at c=128 is better than ePHPm's (1.02 ms against
-1.16 ms) on less CPU (4.86 cores against 5.75). `per_request` to `per_request` is 0.69x-0.75x, which
-is the real size of the remaining gap.
+Worker to worker: **1.05x–1.13x at N=8** and **1.04x–1.05x at N=12** — ahead at both concurrencies
+and both lane counts, where the previous run had this module behind at c=32. p99 at c=32 is less
+than half ePHPm's (0.58 ms against 2.53 ms) on less CPU (4.98 cores against 5.64). `per_request` to
+`per_request` is 0.70x–0.78x, which is the real size of the remaining gap.
+
+### What changed since the previous run, and what did not
+
+Two things were different on paper — Volucer gained the `request`-by-value hand-in (`e01282f`), and
+the module gained the `tsrm_shutdown()` fix — so the natural reading is that they explain the
+`worker` improvement. **Measured, they do not, and saying so is the point of this note.**
+
+The published table's `worker` row at N=8/c=32 was 83,673. Re-running the *exact* configuration that
+produced it — Volucer `v0.9.0` from a detached worktree, the old module at
+`vbench/pkg/worker/volucer_php.so` — measured **97,800** in three rounds. Every other combination
+measured the same: new host with old module 97,700, old host with new module 97,500. The
+hand-in change is worth **nothing measurable on this workload**, and the module fix is a correctness
+fix with no throughput effect.
+
+So the 83,673 was a low reading, not a slower build. The most likely cause is environmental drift on
+this host — it has 38 days of uptime, and the published note already records that "the same ePHPm
+build answered 83k one day and 45k another". That is why ePHPm's own `worker` arm, which nothing
+touched, reproduced within 0.7% while this module's did not: **a control that agrees and a treatment
+that does not is a reason to distrust the treatment's history, not to credit the change.**
+
+A 5-round confirmation at N=8/c=32 was run for the same reason, and it held: this module
+95,059–99,756, ePHPm 88,637–90,647.
 
 ### The table this replaced, and why it was wrong
 
@@ -1071,8 +1094,10 @@ has already been wrong once by assuming where the cost was.
 
 The remaining gap to ePHPm's 245,013 rps is a **mode**, not a transport: that number is ePHPm's
 worker mode, with a resident application per lane, and this module now has that mode — measured
-above. Against it, `per_request` is 0.69x-0.75x while `worker` is 0.87x-1.10x. The rest is the
-dispatcher, not the transport.
+above, and ahead of ePHPm's `worker` at every concurrency and lane count tested (1.04x–1.13x).
+Against its `per_request`, this module is 0.70x–0.78x, and the rest of the distance to ePHPm's
+absolute number is the difference between a bare origin and a server with a front end in front of
+it, not the transport.
 
 ### How to measure it without repeating the mistakes
 
@@ -1082,6 +1107,20 @@ Each rule cost a wrong answer:
   `[server] threads` while its own concurrency limit is fixed, it is parking a thread it should be
   yielding. Four runs, one variable, no code.
 - **Compare only within one session.** The same ePHPm build answered 83k one day and 45k another.
+  This one cost a second table: re-running the 2026-12-12 configuration unchanged moved this
+  module's `worker` row from 83,673 to 97,800, while ePHPm's untouched arms reproduced within 0.7%.
+  A change that is followed by a gain is not thereby the cause of it.
+- **A zero is a harness fault, never an arm result.** Two ways to get one here: the generator on the
+  wrong host, and an arm that died before the run. `rerun.sh` now refuses to write the row and names
+  the reason, because a zero in a rate column reads like a catastrophically slow arm and has already
+  cost this project one wrong table.
+- **Source the environment before believing a number.** Without `CLIENT_SSH` the generator runs on
+  the *server* host and `wrk` reports `unable to connect to 127.0.0.1:<port>` — the server is bound to
+  the LAN address. Every cell was 0 and the log looked like a config error.
+- **An empty log is not a passing log.** The worker arm silently rebooted its lane 1.7 million times
+  because the benchmark app's `bootstrap.php` could not `require` its sibling checkout; the rate was
+  0 and the cause was one missing directory. Reading the first lines of the arm's own log, rather
+  than only the summary line, is what found it.
 - **Name the binary explicitly.** A harness default is overridden by any exported variable.
 - **The generator must be a separate host.** A co-located `wrk` caps near 70k on a 12-thread box and
   every arm then reads the same number.
@@ -1103,8 +1142,12 @@ Each rule cost a wrong answer:
   was the only number that contradicted the model. If one cell disagrees with the physics of the
   mode, suspect the cell.
 
-The harness is at `~/vbench` on the benchmark host and mirrored at `E:\Sailantis\volucer-bench` on
-the development machine, outside this repository: it drives ePHPm, Volucer, the module and `wrk`.
+The harness is at `~/vbench` on the benchmark host (the 12-core `azera-competition`) and drives
+ePHPm, Volucer, the module and `wrk`; the generator is the sibling host `192.168.9.139`. It is
+outside this repository, but [`experiments/benchmark/rerun.sh`](experiments/benchmark/rerun.sh) is
+the run script kept here, because the three ways this sweep can silently produce zeros — no
+`CLIENT_SSH`, a `bootstrap.php` that cannot find its sibling checkout, an arm that dies before its
+first request — are all in it, guarded and commented.
 
 ## Why multiple embedded PHP engines are not the baseline, measured
 
