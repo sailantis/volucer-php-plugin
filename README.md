@@ -590,21 +590,31 @@ heap-corrupting bug was, and why it survived a green suite.
 
 The suites above skip when there is no PHP engine, so that a contributor with nothing installed gets a
 green run. The cost of that kindness is that a fully skipped run and a fully executed run both report
-`ok`, indistinguishably. `ci.yml` never links PHP, so for a long time every one of these suites
-skipped on every push.
+`ok`, indistinguishably.
 
-`.github/workflows/php-engine.yml` is the other half. It links a real engine, and it sets
-`VOLUCER_REQUIRE_PHP=1`, which turns any skip into a failure via
-`volucer_php_ffi::require_engine_or_skip` — so `0 passed; 15 failed` replaces the misleading
-`15 passed` when the engine is missing. It runs on a self-hosted Linux runner (label `php`, with the
-source tree under `PHP_SRC_ROOT`) and **only on `push` to `main` and manual dispatch**: this repository
-is public, and a self-hosted runner reachable from a fork pull request would run untrusted code.
+There was a second, worse problem, and fixing the first is what exposed it. `cargo test` does **not**
+build a `cdylib`, so the module that `abi.rs`, `conformance.rs`, `worker.rs` and `stop.rs` load did not
+exist on a clean machine — and CI never ran `cargo build -p volucer-php-module`. `abi.rs` panicked
+(`no libvolucer_php.so found beside …/target/debug`), so `CI` was **red on every push**, while the other
+suites quietly skipped. Each suite also had its own private copy of the artifact search, which is how
+they came to disagree about what a missing artifact means.
+
+`volucer_php_ffi::module_artifact` is now the one search, and it builds the module when the artifact is
+missing, so `cargo test --workspace` works from a fresh checkout with no preparation. `VOLUCER_NO_BUILD`
+opts out for a job that builds the artifact itself.
+
+`.github/workflows/php-engine.yml` is the other half: it links a real engine and sets
+`VOLUCER_REQUIRE_PHP=1`, which turns any skip into a failure via `require_engine_or_skip` — so
+`0 passed; 15 failed` replaces the misleading `15 passed` when the engine is missing. It runs on a
+self-hosted Linux runner (label `php`, source tree under `PHP_SRC_ROOT`) and **only on `push` to `main`
+and manual dispatch**: this repository is public, and a self-hosted runner reachable from a fork pull
+request would run untrusted code.
 
 Two limits are worth stating rather than discovering:
 
 - **Linux only.** The startup bug this replaced was found on Windows, and no scheduled job exercises
-  Windows with an engine. `cargo test` on Windows still skips every engine suite, so a Windows-only
-  regression stays invisible until someone runs it by hand.
+  Windows with an engine. `cargo test` on Windows still skips the engine-gated cases, so a
+  Windows-only regression stays invisible until someone runs it by hand.
 - **One PHP version.** The matrix builds `8.5.13`. Side-by-side versions are the point of the packaging
   phase, which is what will widen it.
 

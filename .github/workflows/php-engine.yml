@@ -1,11 +1,13 @@
 name: PHP engine
 
 # The suites in this workspace skip when there is no PHP engine, so that a contributor with nothing
-# installed gets a green run. `ci.yml` therefore never links PHP — and for a long time that meant every
-# engine suite skipped on every push, silently. A heap-corrupting startup bug lived in the shim with a
-# green build the whole time, and it was only found by running the suite by hand.
+# installed gets a green run. `ci.yml` therefore never links PHP — but the engine-gated cases were not
+# the only thing missing there. `cargo test` does not build a `cdylib`, so the loadable module the
+# `abi`/`conformance`/`worker`/`stop` suites open did not exist on a clean checkout, and `abi.rs`
+# panicked rather than skipped: `CI` was red on every push. `volucer_php_ffi::module_artifact` now
+# builds it when absent, so plain `cargo test --workspace` works with no preparation.
 #
-# This workflow is the other half: it runs the *same* tests with an engine linked, and sets
+# This workflow is the other half: it runs the same tests with an engine linked, and sets
 # `VOLUCER_REQUIRE_PHP=1` so a skip fails instead of passing. That is the difference between "all 15
 # passed" and "all 15 returned early", which the ordinary output cannot express.
 #

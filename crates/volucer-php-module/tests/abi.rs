@@ -321,26 +321,19 @@ const MODULE_NAMES: &[&str] = &["libvolucer_php.dylib"];
 const MODULE_NAMES: &[&str] = &["libvolucer_php.so"];
 
 /// The built module, beside the test binary.
+///
+/// The search, and the `cargo build` that makes the artifact exist when it does not, live in
+/// `volucer_php_ffi::module_artifact`; this is only the "must have one" wrapper. `cargo test` does
+/// not build a `cdylib`, so without that build this suite panicked on every clean machine — which is
+/// what CI did on every push.
 fn module_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("VOLUCER_PHP_MODULE") {
-        return PathBuf::from(path);
-    }
-    let mut dir = std::env::current_exe().expect("current_exe");
-    dir.pop();
-    if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.pop();
-    }
-    for name in MODULE_NAMES {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!(
-        "no {} found beside {}; set VOLUCER_PHP_MODULE to the built shared object",
-        MODULE_NAMES.join(" or "),
-        dir.display()
-    );
+    volucer_php_ffi::module_artifact().unwrap_or_else(|| {
+        panic!(
+            "no {} found beside the test binary and building it did not produce one; set \
+             VOLUCER_PHP_MODULE to the built shared object",
+            MODULE_NAMES.join(" or ")
+        )
+    })
 }
 
 /// Read a `(ptr, len)` string the module owns.

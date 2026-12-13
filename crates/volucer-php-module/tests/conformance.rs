@@ -46,20 +46,12 @@ const MODULE_NAMES: &[&str] = &["libvolucer_php.dylib"];
 const MODULE_NAMES: &[&str] = &["libvolucer_php.so"];
 
 /// Find the module this workspace has built, beside the test binary.
+///
+/// The search and the build-if-missing live in `volucer_php_ffi::module_artifact`, shared with the
+/// other suites that load the module — see the note there for why `cargo test` alone does not produce
+/// the artifact.
 fn module_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("VOLUCER_PHP_MODULE") {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let mut dir = std::env::current_exe().ok()?;
-    dir.pop();
-    if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.pop();
-    }
-    MODULE_NAMES
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    volucer_php_ffi::module_artifact()
 }
 
 /// The module, or the reason it cannot be used.

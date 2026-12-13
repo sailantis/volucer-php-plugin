@@ -21,13 +21,6 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-#[cfg(windows)]
-const MODULE_NAMES: &[&str] = &["volucer_php.dll"];
-#[cfg(target_os = "macos")]
-const MODULE_NAMES: &[&str] = &["libvolucer_php.dylib"];
-#[cfg(all(unix, not(target_os = "macos")))]
-const MODULE_NAMES: &[&str] = &["libvolucer_php.so"];
-
 /// Set in the child so it does not have to rediscover the module, and so the parent knows which half
 /// of this file it is running.
 const CHILD_MODULE: &str = "VOLUCER_STOP_TEST_MODULE";
@@ -40,10 +33,24 @@ const STATUS_HEAP_CORRUPTION: i32 = 0xc000_0374u32 as i32;
 
 /// The child half: a complete engine lifecycle, ending in `stop`.
 ///
-/// Returns `None` when this process is the test rather than the child.
+/// Returns `None` when this process is the test rather than the child, or when the child has nothing
+/// to exercise.
 fn run_child() -> Option<()> {
     let path = PathBuf::from(std::env::var_os(CHILD_MODULE)?);
-    let module = volucer_module::load(&path).expect("the child loads the module");
+    let module = match volucer_module::load(&path) {
+        Ok(module) => module,
+        Err(volucer_module::ModuleError::NoEngine { message, .. }) => {
+            // A stub build has no engine to start, so there is no lifecycle to run and nothing to
+            // assert about shutdown. `require_engine_or_skip` decides whether that is allowed: with
+            // `VOLUCER_REQUIRE_PHP` set it panics here, which the parent sees as a non-zero exit —
+            // otherwise this child exits 0 and the parent reads it as a skip. Without that call a job
+            // demanding an engine would see this suite "pass" while the child did nothing.
+            volucer_php_ffi::require_engine_or_skip(&message);
+            eprintln!("skipped: {message}");
+            return None;
+        }
+        Err(err) => panic!("the child loads the module: {err}"),
+    };
 
     module.start("", None).expect("the child starts the engine");
     // SAFETY: registering this thread before its first request, as the ABI requires.
@@ -92,9 +99,16 @@ fn run_child() -> Option<()> {
 
 #[test]
 fn starting_a_request_and_stopping_does_not_abort_the_process() {
-    if run_child().is_some() {
+    // A child is identified by the variable, not by what `run_child` returned. Returning `None` from a
+    // *child* means "nothing to exercise here", and falling through to the parent's body on that would
+    // spawn another child — which spawned another, unboundedly. Measured: the suite hung instead of
+    // failing, because every link in the chain was waiting for the next one.
+    let is_child = std::env::var_os(CHILD_MODULE).is_some();
+    let ran = run_child();
+    if is_child {
         return;
     }
+    assert!(ran.is_none(), "the parent never runs the child's half");
 
     let Some(module) = module_path() else {
         let reason =
@@ -138,18 +152,10 @@ fn starting_a_request_and_stopping_does_not_abort_the_process() {
 }
 
 /// The module beside the test binary, or `VOLUCER_PHP_MODULE`.
+///
+/// Delegates to the shared search, which also builds the `cdylib` when it is absent — `cargo test`
+/// does not build one, so on a clean machine this used to find nothing and skip the only suite that
+/// covers shutdown.
 fn module_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("VOLUCER_PHP_MODULE") {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let mut dir = std::env::current_exe().ok()?;
-    dir.pop();
-    if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.pop();
-    }
-    MODULE_NAMES
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    volucer_php_ffi::module_artifact()
 }

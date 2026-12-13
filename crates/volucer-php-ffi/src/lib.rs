@@ -76,6 +76,86 @@ pub fn require_engine_or_skip(reason: &str) {
     );
 }
 
+/// The built loadable module, beside the current test binary — building it if necessary.
+///
+/// Every suite that `dlopen`s the module needs this, and each one had its own copy of the search,
+/// which is how they drifted: `abi.rs` panicked when the artifact was missing while the others
+/// treated it as "nothing to do". Both behaviours were wrong for CI, because **`cargo test` does not
+/// build a `cdylib`** — so on a clean machine the artifact the suites load does not exist, and the
+/// suite under test is the very crate that was never built. CI ran red on every push because of it.
+///
+/// Order: `VOLUCER_PHP_MODULE` if set, then beside the test binary, then a `cargo build` of the
+/// module (skipped when `VOLUCER_NO_BUILD` is set, for a job that builds the artifact itself and
+/// wants to control the profile and the SDK). Returns `None` only when the artifact still is not
+/// there, so a caller can decide whether that is a skip or a failure.
+#[must_use]
+pub fn module_artifact() -> Option<std::path::PathBuf> {
+    const NAMES: &[&str] = &[
+        #[cfg(windows)]
+        "volucer_php.dll",
+        #[cfg(target_os = "macos")]
+        "libvolucer_php.dylib",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "libvolucer_php.so",
+    ];
+
+    if let Some(path) = std::env::var_os("VOLUCER_PHP_MODULE") {
+        let path = std::path::PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+
+    let mut dir = std::env::current_exe().ok()?;
+    dir.pop();
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.pop();
+    }
+
+    let find = |dir: &std::path::Path| {
+        NAMES
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    };
+
+    if let Some(found) = find(&dir) {
+        return Some(found);
+    }
+
+    let refused = std::env::var("VOLUCER_NO_BUILD")
+        .map(|value| !matches!(value.trim(), "" | "0" | "false"))
+        .unwrap_or(false);
+    if refused {
+        return None;
+    }
+
+    // The profile has to match, because the loader compares what it finds against what it expects and
+    // both halves must be built against the same SDK.
+    let profile = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("debug");
+    let mut command = std::process::Command::new(env!("CARGO"));
+    command.args(["build", "-p", "volucer-php-module", "--lib"]);
+    if profile == "release" {
+        command.arg("--release");
+    }
+    if let Some(target) = dir.parent() {
+        command.env("CARGO_TARGET_DIR", target);
+    }
+    // A failure here is not fatal: the caller reports "no artifact" and decides. The build's own
+    // error is on stderr already, which is more useful than anything this could add.
+    let _ = command.status();
+    find(&dir)
+}
+
+/// Whether `VOLUCER_REQUIRE_PHP` demands a real engine in this run.
+#[must_use]
+pub fn engine_is_required() -> bool {
+    std::env::var("VOLUCER_REQUIRE_PHP")
+        .map(|value| !matches!(value.trim(), "" | "0" | "false"))
+        .unwrap_or(false)
+}
+
 /// What a request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
