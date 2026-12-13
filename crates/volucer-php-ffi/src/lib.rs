@@ -197,6 +197,32 @@ pub enum Error {
     #[error("PHP engine startup failed: {0}")]
     Startup(String),
 
+    /// An extension the host declared with `extension=` did not load.
+    ///
+    /// `missing` is the set of names `module_registry` does not contain, and `log` is PHP's own
+    /// explanation — which distinguishes a wrong module API from a missing file, and is the sentence
+    /// an operator actually needs.
+    ///
+    /// The engine has already been stopped when this is returned: a refused start leaves nothing
+    /// running.
+    #[error(
+        "the engine started but the extension{} the host declared ({}) did not load, so every \
+         request would fail on the functions they register; PHP's own explanation: {}",
+        if missing.len() == 1 { "" } else { "s" },
+        missing.join(", "),
+        if log.trim().is_empty() {
+            "none was recorded, which means the extension was never opened".to_string()
+        } else {
+            log.trim().to_string()
+        }
+    )]
+    ExtensionNotLoaded {
+        /// The declared names the engine did not register.
+        missing: Vec<String>,
+        /// PHP's lifecycle log, which says why.
+        log: String,
+    },
+
     /// `php_request_startup()` failed: the body could not be parsed, or a module's RINIT bailed out.
     /// No request is active afterwards.
     #[error("PHP request startup failed; the request body could not be parsed")]
@@ -307,6 +333,10 @@ mod ffi {
         pub fn request_log(out_len: *mut usize) -> *const c_char;
         #[link_name = "vphp_request_had_fatal"]
         pub fn request_had_fatal() -> c_int;
+        #[link_name = "vphp_lifecycle_log"]
+        pub fn lifecycle_log(out_len: *mut usize) -> *const c_char;
+        #[link_name = "vphp_missing_extensions"]
+        pub fn missing_extensions(out_len: *mut usize) -> *const c_char;
 
         #[link_name = "vphp_worker_run"]
         pub fn worker_run(entrypoint: *const c_char, ops: *const super::RawWorkerOps) -> c_int;
@@ -369,6 +399,12 @@ mod stub {
     }
     pub extern "C" fn request_had_fatal() -> c_int {
         0
+    }
+    pub extern "C" fn lifecycle_log(_out_len: *mut usize) -> *const c_char {
+        std::ptr::null()
+    }
+    pub extern "C" fn missing_extensions(_out_len: *mut usize) -> *const c_char {
+        std::ptr::null()
     }
     pub extern "C" fn worker_run(
         _entrypoint: *const c_char,
@@ -438,6 +474,8 @@ mod shim {
         response_status() -> c_int,
         response_header_count() -> usize,
         request_had_fatal() -> c_int,
+        lifecycle_log(out_len: *mut usize) -> *const c_char,
+        missing_extensions(out_len: *mut usize) -> *const c_char,
     }
 
     /// Worker-mode entry points. Hand-written rather than added to the `forward!` list because the
@@ -574,6 +612,48 @@ mod shim {
             String::new()
         }
     }
+
+    /// Copy the lines PHP produced outside any request out of the shim's buffer.
+    pub fn lifecycle_text() -> String {
+        let mut len = 0usize;
+        // SAFETY: same contract as the request log: the shim owns the buffer and this copies it.
+        #[cfg(php_linked)]
+        unsafe {
+            let ptr = super::ffi::lifecycle_log(&mut len);
+            if ptr.is_null() || len == 0 {
+                String::new()
+            } else {
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
+        #[cfg(not(php_linked))]
+        {
+            let _ = len;
+            String::new()
+        }
+    }
+
+    /// The declared extension names the engine did not register, one per line.
+    pub fn missing_extension_names() -> String {
+        let mut len = 0usize;
+        // SAFETY: the shim owns the buffer and this copies it.
+        #[cfg(php_linked)]
+        unsafe {
+            let ptr = super::ffi::missing_extensions(&mut len);
+            if ptr.is_null() || len == 0 {
+                String::new()
+            } else {
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
+        #[cfg(not(php_linked))]
+        {
+            let _ = len;
+            String::new()
+        }
+    }
 }
 
 /// # Safety
@@ -658,11 +738,34 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::NoEngine`] when this build has no engine linked, [`Error::Startup`] when PHP refuses
-    /// to start (the message names the cause), or [`Error::AlreadyStarted`] when one is already
-    /// running.
+    /// to start (the message names the cause), [`Error::AlreadyStarted`] when one is already
+    /// running, or [`Error::ExtensionNotLoaded`] when an extension the host declared did not load.
+    ///
+    /// # Why a declared extension that did not load is an error, not a warning
+    ///
+    /// PHP's own behaviour is to warn and carry on, and for a web server that is defensible: the
+    /// operator reads the log and fixes the ini. For a plugin it is the worst possible shape,
+    /// because the engine came up, requests were served, and the *application* failed later on a
+    /// missing function that has nothing to do with the code being debugged. The host declared the
+    /// extension at the one moment it could still be refused, so refusing there is what turns a
+    /// mystery into a sentence.
+    ///
+    /// Measured: a real 8.4 extension (`bz2`) selected under an 8.5 engine. PHP reported
+    /// `Unable to initialize module / Module compiled with module API=20240924 / PHP compiled with
+    /// module API=20250925`, and with stock ini that text was *displayed* — into the body of the next
+    /// request. This check and the seeded `log_errors=1` are why it is now
+    /// [`Error::ExtensionNotLoaded`] with the engine's own explanation attached.
+    ///
+    /// The engine is stopped before the error is returned, so the process is not left holding a
+    /// running engine behind a failed start.
     pub fn start() -> Result<Self, Error> {
         if shim::engine_start() == rc::OK {
-            return Ok(Engine { owned: true });
+            let engine = Engine { owned: true };
+            if let Err(err) = engine.verify_declared_extensions() {
+                engine.stop();
+                return Err(err);
+            }
+            return Ok(engine);
         }
         if !LINKED {
             return Err(Error::NoEngine);
@@ -677,10 +780,45 @@ impl Engine {
         }
     }
 
+    /// Compare what the host declared with `extension=` against what the engine registered.
+    ///
+    /// Split out of [`Engine::start`] so the check has one job and can be skipped by a caller that
+    /// deliberately tolerates a missing extension — which is what the tests do when an optional
+    /// fixture could not be built.
+    fn verify_declared_extensions(&self) -> Result<(), Error> {
+        let missing = shim::missing_extension_names();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Error::ExtensionNotLoaded {
+            missing: missing.lines().map(str::to_owned).collect(),
+            log: shim::lifecycle_text(),
+        })
+    }
+
     /// The PHP version string, for example `"8.5.13"`.
     #[must_use]
     pub fn version() -> String {
         shim::version()
+    }
+
+    /// Everything PHP reported outside a request: module startup, a shared extension that would not
+    /// load, and module shutdown.
+    ///
+    /// **This is where a failed extension goes**, and it is why the crate seeds its own error-reporting
+    /// defaults. With PHP's stock ini a module that fails at startup is *displayed* rather than
+    /// logged, and "display" for this SAPI means the response buffer — so the message was measured
+    /// arriving as HTML in the body of the next request. Now it lands here instead, and the engine
+    /// refuses to start when an extension the host asked for did not load (see
+    /// [`Engine::start`]).
+    ///
+    /// Empty is the normal answer for an engine that loaded everything it was told to.
+    ///
+    /// Reading it does not clear it: the buffer belongs to the process, so a supervisor that wants a
+    /// startup report can read it at any time afterwards.
+    #[must_use]
+    pub fn lifecycle_log() -> String {
+        shim::lifecycle_text()
     }
 
     /// Whether the engine was built with Zend Thread Safety.

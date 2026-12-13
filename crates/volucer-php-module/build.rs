@@ -103,10 +103,58 @@ fn main() {
         println!("cargo::rustc-link-arg=-Wl,-rpath,@loader_path");
     }
 
-    build_probe_extension(&sdk);
+    build_fixture_extension(
+        &sdk,
+        &Fixture {
+            source: "tests/fixtures/volucer_probe.c",
+            stem: "volucer_probe",
+            file_name: if cfg!(windows) {
+                "php_volucer_probe.dll"
+            } else {
+                "volucer_probe.so"
+            },
+            compile_dl: "COMPILE_DL_VOLUCER_PROBE",
+        },
+        "VOLUCER_PROBE_EXTENSION",
+    );
+    // The mismatch fixture's *purpose* is to be refused, so the suite that uses it needs to know the
+    // file exists but never needs it to load. Building it the same way is what guarantees it is a real
+    // extension rather than a text file PHP would reject for the wrong reason.
+    build_fixture_extension(
+        &sdk,
+        &Fixture {
+            source: "tests/fixtures/volucer_mismatch.c",
+            stem: "volucer_mismatch",
+            file_name: if cfg!(windows) {
+                "php_volucer_mismatch.dll"
+            } else {
+                "volucer_mismatch.so"
+            },
+            compile_dl: "COMPILE_DL_VOLUCER_MISMATCH",
+        },
+        "VOLUCER_MISMATCH_EXTENSION",
+    );
 }
 
-/// Compile the test fixture extension into `OUT_DIR`, and tell the suite where it is.
+/// A fixture extension to build: its source file and the stem PHP will know it by.
+struct Fixture {
+    /// The `.c` file under `tests/fixtures`.
+    source: &'static str,
+    /// The module name, which is what `extension=` names and what the link output is called after.
+    stem: &'static str,
+    /// The file name the built shared object must have.
+    ///
+    /// PHP resolves `extension=<stem>` to a platform-specific name, and the two platforms disagree:
+    /// Windows wants `php_<stem>.dll`, Unix wants plain `<stem>.so` with no `lib` or `php_` prefix, on
+    /// macOS as well. Measured — the first version wrote `libphp_volucer_probe.so` on Linux and the
+    /// engine reported "Unable to load dynamic library", listing the two names it had tried.
+    file_name: &'static str,
+    /// The `COMPILE_DL_*` macro that makes the extension export `get_module`, the symbol PHP looks
+    /// for. Without it the build succeeds and loading fails, which is the least useful combination.
+    compile_dl: &'static str,
+}
+
+/// Compile the test fixtures into `OUT_DIR`, and tell the suite where they are.
 ///
 /// Here rather than in the test, for one reason: `cc` reads cargo's build-script environment
 /// (`OPT_LEVEL`, `TARGET`, `HOST`), so invoking it from a test — which runs without that environment —
@@ -117,12 +165,13 @@ fn main() {
 /// A failure is a warning, not an error: the suite reports its own skip, and `VOLUCER_REQUIRE_PHP`
 /// turns that into a failure where an engine was demanded. Making it fatal here would mean a
 /// contributor with a working engine but no C compiler could not run *any* of this crate's tests.
-fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
-    let source = PathBuf::from("tests/fixtures/volucer_probe.c");
+fn build_fixture_extension(sdk: &volucer_php_sdk::Sdk, fixture: &Fixture, env_var: &str) {
+    let source = PathBuf::from(fixture.source);
     println!("cargo::rerun-if-changed={}", source.display());
     if !source.is_file() {
         println!(
-            "cargo::warning=the extension-crash fixture is missing at {}",
+            "cargo::warning=the {} fixture is missing at {}",
+            fixture.stem,
             source.display()
         );
         return;
@@ -164,7 +213,7 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
         .out_dir(&out_dir)
         // `COMPILE_DL_*` is what makes the extension export `get_module`, the symbol PHP looks for.
         // Without it the build succeeds and loading fails, which is the least useful combination.
-        .define("COMPILE_DL_VOLUCER_PROBE", None)
+        .define(fixture.compile_dl, None)
         .warnings(false)
         .extra_warnings(false);
     for define in sdk.defines() {
@@ -182,9 +231,11 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
         build.std("gnu17");
         build.define("_GNU_SOURCE", None);
     }
-    build.compile("volucer_probe_object");
+    build.compile(&format!("{}_object", fixture.stem));
 
     // `cc` names object files `<hash>-<stem>.o`, so the one to link is found rather than guessed.
+    let object_suffix = format!("-{}.o", fixture.stem);
+    let object_plain = format!("{}.o", fixture.stem);
     let object = std::fs::read_dir(&out_dir)
         .ok()
         .into_iter()
@@ -194,10 +245,13 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
         .find(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with("-volucer_probe.o") || name == "volucer_probe.o")
+                .is_some_and(|name| name.ends_with(&object_suffix) || name == object_plain)
         });
     let Some(object) = object else {
-        println!("cargo::warning=the extension-crash fixture produced no object file");
+        println!(
+            "cargo::warning=the {} fixture produced no object file",
+            fixture.stem
+        );
         return;
     };
 
@@ -206,11 +260,7 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
     // prefix, on macOS as well. Measured — the first version wrote `libphp_volucer_probe.so` on Linux
     // and the engine reported "Unable to load dynamic library 'volucer_probe'", listing the two names
     // it had tried.
-    let output = if cfg!(windows) {
-        out_dir.join("php_volucer_probe.dll")
-    } else {
-        out_dir.join("volucer_probe.so")
-    };
+    let output = out_dir.join(fixture.file_name);
 
     // The linker is whatever `cc` decided on, and its environment must come with it: `cc` sets up
     // MSVC's `LIB`/`INCLUDE`/`PATH` for its own invocations, and a bare `Command::new` inherits none of
@@ -229,7 +279,7 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
         let work = std::env::temp_dir().join(format!("volucer-probe-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).expect("create the link directory");
-        let object_obj = work.join("volucer_probe.obj");
+        let object_obj = work.join(format!("{}.obj", fixture.stem));
         if let Err(err) = std::fs::copy(&object, &object_obj) {
             println!("cargo::warning=could not stage the fixture object: {err}");
             return;
@@ -263,17 +313,30 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         let _ = std::fs::remove_dir_all(&work);
-        finish(linker.path(), &object, &output, status, &rendered.join(" "));
+        finish(
+            linker.path(),
+            &object,
+            &output,
+            status,
+            &rendered.join(" "),
+            env_var,
+        );
         return;
     }
-
     link.arg("-shared").arg(&object).arg("-o").arg(&output);
     let status = link.status();
     let rendered: Vec<String> = link
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    finish(linker.path(), &object, &output, status, &rendered.join(" "));
+    finish(
+        linker.path(),
+        &object,
+        &output,
+        status,
+        &rendered.join(" "),
+        env_var,
+    );
 }
 
 /// Report whether the fixture linked, and publish its path when it did.
@@ -283,6 +346,7 @@ fn finish(
     output: &std::path::Path,
     status: std::io::Result<std::process::ExitStatus>,
     args: &str,
+    env_var: &str,
 ) {
     match status {
         Ok(status) if status.success() && output.is_file() => {
@@ -296,16 +360,24 @@ fn finish(
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            println!("cargo::rustc-env=VOLUCER_PROBE_EXTENSION={name}");
+            println!("cargo::rustc-env={env_var}={name}");
         }
         Ok(status) => println!(
-            "cargo::warning=the extension-crash fixture did not link ({status}); command: {} {args} (object {}, output {})",
+            "cargo::warning=the {} fixture did not link ({status}); command: {} {args} (object {}, output {})",
+            output
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             linker.display(),
             object.display(),
             output.display()
         ),
         Err(err) => println!(
-            "cargo::warning=the extension-crash fixture could not be linked ({err}); the suite will skip"
+            "cargo::warning=the {} fixture could not be linked ({err}); the suite will skip",
+            output
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default()
         ),
     }
 }

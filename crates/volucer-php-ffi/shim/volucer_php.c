@@ -137,11 +137,38 @@ ZEND_TLS int g_engine_thread;
 static vphp_log_sink g_log_sink;
 static char g_last_error[512];
 
+/* Lines PHP produced OUTSIDE any request: module startup, a shared extension
+ * that would not load, and module shutdown. Kept separate from the per-request
+ * log because it outlives every request and belongs to the engine, not to an
+ * answer.
+ *
+ * **It exists because this output had nowhere to go.** With PHP's compiled-in
+ * defaults a startup failure is *displayed* rather than logged
+ * (`display_startup_errors=1`, `log_errors=0`), and "display" for a SAPI means
+ * `sapi_module.ub_write` -- our response buffer. Measured on a real 8.4
+ * extension loaded into an 8.5 engine: the module-API mismatch was captured
+ * into the *next request's body* as HTML. A 200 with an HTML warning in front of
+ * the page. Two things fix it: the defaults below seed `log_errors=1` so PHP
+ * takes the log path, and this buffer is where the sink's lines are collected
+ * so a host can read them without installing its own sink. */
+static char *g_lifecycle;
+static size_t g_lifecycle_len;
+static size_t g_lifecycle_cap;
+
+/* The declared extensions the engine did not register, snapshotted at the end of
+ * a successful start. See snapshot_missing_extensions(). */
+static char g_missing[1024];
+static size_t g_missing_len;
+
 /* php.ini lines for the next engine start. PHP holds the pointer for the life
- * of the process, so this has to outlive the call. */
+ * of the process, so this has to outlive the call.
+ *
+ * `g_ini` is what the HOST supplied. `g_ini_effective` is what PHP is actually
+ * given: our defaults first, then the host's lines. See build_effective_ini(). */
 #define VPHP_INI_MAX 16384
 static char g_ini[VPHP_INI_MAX];
 static size_t g_ini_len;
+static char g_ini_effective[VPHP_INI_MAX];
 
 /* A stable non-NULL sentinel for SG(server_context).
  *
@@ -180,6 +207,114 @@ static void vphp_unlock_engine(void) { pthread_mutex_unlock(&g_engine_lock); }
 
 static void set_last_error(const char *what) {
     snprintf(g_last_error, sizeof(g_last_error), "%s", what ? what : "unknown");
+}
+
+/* Our error-reporting defaults, in front of whatever the host supplied.
+ *
+ * PHP's compiled-in defaults are the CLI/web-server ones, and two of them are
+ * wrong for this SAPI in a way that is invisible until something goes wrong:
+ *
+ *   - `log_errors=0`. Everything PHP reports therefore takes the *display*
+ *     path, and `vphp_log_message` -- the only place `vphp_request_log` and the
+ *     host's log sink are fed -- is never called. Measured: `trigger_error(...,
+ *     E_USER_WARNING)` with no host ini produced `log=""` and the warning in
+ *     the body. The documented contract in volucer_php.h ("PHP's own error-log
+ *     lines produced during this request") was empty by default, so a host that
+ *     did not know to set `log_errors` got no diagnostics at all.
+ *   - `display_startup_errors=1`. A shared extension that fails at module
+ *     startup is *displayed*, which for a SAPI means `ub_write`, which is our
+ *     response buffer -- but no request is open at that moment. Measured: the
+ *     module-API mismatch for a real 8.4 extension appeared as HTML in the body
+ *     of the *first request after startup*. A 200 with a warning glued to the
+ *     front of the page, on a request that had nothing to do with it.
+ *
+ * `display_errors` deliberately stays ON: an uncaught fatal arriving in the body
+ * is what a SAPI is supposed to do, and `tests/abi.rs` asserts that the fatal's
+ * message reaches the body. With `log_errors` also on, the same message goes to
+ * both places, which is what php-fpm does and what an operator expects.
+ *
+ * The host's own lines come last, because `php_ini_parser_cb` lets the last
+ * occurrence of a directive win within `sapi_module.ini_entries`. A host that
+ * wants PHP's stock behaviour can therefore put `log_errors=0` in its ini and
+ * get exactly that: these are defaults, not policy. */
+static const char *const VPHP_INI_DEFAULTS =
+    "log_errors=1\n"
+    "display_startup_errors=0\n"
+    "html_errors=0\n";
+
+/* Filled at the end of a successful start; see its definition. Declared here
+ * because `engine_start_locked` is above it in the file. */
+static void snapshot_missing_extensions(void);
+
+/* Compose the ini PHP is started with: defaults, then the host's lines.
+ *
+ * `html_errors=0` is here for a different reason from the rest. HTML error
+ * markup in a response body is a web-SAPI convention, and a host may be serving
+ * JSON, an API, or a worker lane; the HTML wrapper turns a one-line warning into
+ * `<br />\n<b>Warning</b>: ...`, which no machine-readable consumer wants. A
+ * host that serves HTML pages can turn it back on in one line.
+ *
+ * There is deliberately no `log_errors_max_len` here: 8.5 no longer has that
+ * directive (`UPGRADING` drops it with the rest of the truncating log path), so
+ * seeding it would be a line that looks like a fix and is silently ignored.
+ * Returns 0, or -1 if the result does not fit. */
+static int build_effective_ini(void) {
+    size_t defaults_len = strlen(VPHP_INI_DEFAULTS);
+    if (defaults_len + g_ini_len + 1 > sizeof(g_ini_effective)) {
+        set_last_error("php.ini override is too large once the SAPI's own defaults are added");
+        return -1;
+    }
+    memcpy(g_ini_effective, VPHP_INI_DEFAULTS, defaults_len);
+    if (g_ini_len > 0) {
+        memcpy(g_ini_effective + defaults_len, g_ini, g_ini_len);
+    }
+    size_t len = defaults_len + g_ini_len;
+    /* PHP requires every line to end with a newline. Our defaults already do, but
+     * a host's last line may not. */
+    if (len > 0 && g_ini_effective[len - 1] != '\n') {
+        if (len + 2 > sizeof(g_ini_effective)) {
+            set_last_error("php.ini override is too large once the SAPI's own defaults are added");
+            return -1;
+        }
+        g_ini_effective[len++] = '\n';
+    }
+    g_ini_effective[len] = '\0';
+    return 0;
+}
+
+/* Record one line PHP produced outside a request, and forward it to the sink.
+ *
+ * Allocation is `malloc`/`realloc` rather than the engine's allocator on
+ * purpose: the interesting messages arrive during module startup, when the
+ * engine's allocator is mid-initialisation, and again during MSHUTDOWN, after
+ * modules have been torn down. Both are exactly where `emalloc` is not safe to
+ * call.
+ *
+ * A failure to grow the buffer is silent: this is a diagnostic path, and losing
+ * a line is better than bailing out inside PHP's own error reporting. */
+static void lifecycle_record(const char *line) {
+    if (!line) {
+        return;
+    }
+    size_t len = strlen(line);
+    if (g_lifecycle_len + len + 2 > g_lifecycle_cap) {
+        size_t cap = g_lifecycle_cap ? g_lifecycle_cap : 512;
+        while (cap < g_lifecycle_len + len + 2) {
+            if (cap > SIZE_MAX / 2) {
+                return;
+            }
+            cap *= 2;
+        }
+        char *grown = realloc(g_lifecycle, cap);
+        if (!grown) {
+            return;
+        }
+        g_lifecycle = grown;
+        g_lifecycle_cap = cap;
+    }
+    memcpy(g_lifecycle + g_lifecycle_len, line, len);
+    g_lifecycle_len += len;
+    g_lifecycle[g_lifecycle_len++] = '\n';
 }
 
 /* ------------------------------------------------------------- SAPI hooks */
@@ -254,7 +389,25 @@ static void vphp_register_server_variables(zval *track_vars_array) {
 }
 
 /* PHP error-log lines (the `log_errors=On` path with no `error_log` file).
- * Must not call back into PHP and must not unwind. */
+ * Must not call back into PHP and must not unwind.
+ *
+ * # Which buffer a line belongs to
+ *
+ * Both buffers exist because both are needed, and the split is the engine's own
+ * boundary rather than a choice:
+ *
+ *   - **Inside a request** the line is part of that request's answer, so it goes
+ *     to `g_log` and `vphp_request_log` reports it. That is `log_errors=On` in
+ *     php-fpm, and a host that wants to show "this page logged a warning" needs
+ *     it per answer.
+ *   - **Outside one** -- module startup, a shared extension that would not load,
+ *     MSHUTDOWN -- there is no request to attach it to. Before this buffer
+ *     existed those lines reached the host's sink and then vanished, so an
+ *     extension that failed to load was diagnosable only from a sink the host
+ *     happened to install. They now land in `g_lifecycle`, which
+ *     `vphp_lifecycle_log` reports for the process's life.
+ *
+ * The sink is called either way, so a host with its own logging is unaffected. */
 static void vphp_log_message(const char *message, int syslog_type_int) {
     (void)syslog_type_int;
     if (!message) {
@@ -262,6 +415,10 @@ static void vphp_log_message(const char *message, int syslog_type_int) {
     }
     if (g_log_sink) {
         g_log_sink(message, strlen(message));
+    }
+    if (!g_request_active) {
+        lifecycle_record(message);
+        return;
     }
     size_t len = strlen(message);
     if (g_log_len + len + 2 > g_log_cap) {
@@ -687,18 +844,15 @@ static int engine_start_locked(void) {
 
     sapi_startup(&g_sapi_module);
 
-    if (g_ini_len > 0) {
-        /* PHP requires every line to end with a newline. */
-        if (g_ini[g_ini_len - 1] != '\n') {
-            if (g_ini_len + 2 > sizeof(g_ini)) {
-                set_last_error("php.ini override is too large");
-                return -1;
-            }
-            g_ini[g_ini_len++] = '\n';
-            g_ini[g_ini_len] = '\0';
-        }
-        g_sapi_module.ini_entries = g_ini;
+    /* **The SAPI's defaults go first and the host's lines second**, because the
+     * last occurrence of a directive wins within `ini_entries`. This is also the
+     * one place they can be set: `php_init_config()` reads `sapi_module.ini_entries`
+     * at the end of module startup, and these are PHP_INI_SYSTEM directives.
+     * See VPHP_INI_DEFAULTS for the measurements behind each line. */
+    if (build_effective_ini() != 0) {
+        return -1;
     }
+    g_sapi_module.ini_entries = g_ini_effective;
 
     /* The one call whose failure leaves a half-initialised engine behind.
      *
@@ -792,6 +946,11 @@ static int engine_start_locked(void) {
         /* Without the observer, an exit() from a frameless callback is reported
          * as a bailout: a 500 instead of the response the script produced. */
     } zend_end_try();
+
+    /* Last, and only on the success path: the registry is complete now and the
+     * caller still holds the engine lock. See the note on vphp_missing_extensions
+     * for why the answer is snapshotted rather than read live by the host. */
+    snapshot_missing_extensions();
 
     return VPHP_OK;
 }
@@ -1372,6 +1531,187 @@ VPHP_API const char *vphp_request_log(size_t *out_len) {
 
 VPHP_API int vphp_request_had_fatal(void) {
     return g_fatal_seen;
+}
+
+VPHP_API const char *vphp_lifecycle_log(size_t *out_len) {
+    if (out_len) {
+        *out_len = g_lifecycle_len;
+    }
+    return g_lifecycle;
+}
+
+/* Lowercase only A-Z, leaving every other byte alone.
+ *
+ * **Not `c | 0x20`, which is the tempting version and is wrong.** `'_'` is 0x5F
+ * and `0x5F | 0x20` is 0x7F, so `volucer_probe` became `volucer\x7fprobe` and
+ * the registry lookup missed an extension that had loaded perfectly. Measured by
+ * the extension-crash suite, which failed every case with
+ * "the host's declared extension volucer\u{7f}probe did not load". */
+static char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+/* Names the host declared with `extension=` that the engine did not register.
+ *
+ * # Why a registry check rather than the message PHP printed
+ *
+ * PHP already says what went wrong -- `vphp_lifecycle_log` has the sentence, and
+ * for a module-API mismatch it is a good one ("Module compiled with module
+ * API=20240924 / PHP compiled with module API=20250925 / These options need to
+ * match"). Matching that *text* would be the fragile way to answer the question,
+ * because PHP owns the wording and has changed it.
+ *
+ * `module_registry` is the authoritative answer and it is a hash lookup: if the
+ * host wrote `extension=pdo_mysql` and `pdo_mysql` is not in the registry, it did
+ * not load, whatever the reason. That covers a missing file, a wrong module API,
+ * a wrong build id, and a ZTS/NTS mismatch with one check.
+ *
+ * # What it deliberately does not check
+ *
+ * `zend_extension=` (OPcache and friends). A Zend extension registers under its
+ * own declared name, not its file name -- measured: `zend_extension=opcache`
+ * registers as `Zend OPcache` -- so comparing the ini value against the list
+ * would report a false miss for a perfectly good configuration. A false "your
+ * extension did not load" is worse than no check, so those are left to the
+ * lifecycle log.
+ *
+ * Returns a newline-joined list, ""-terminated when every declared extension
+ * loaded. Parsed from the HOST's lines (`g_ini`) rather than the effective ini,
+ * because our own defaults never declare an extension and only the host's do.
+ *
+ * # Why the snapshot is taken during startup
+ *
+ * The result is stored in a static and read by the host after `start` returns.
+ * `vphp_engine_stop` does **not** take `g_engine_lock` (it is documented as the
+ * starting thread's call, after every lane detached), so a host reading live out
+ * of `module_registry` could race `php_module_shutdown` destroying that hash.
+ *
+ * So this is not a live view: `snapshot_missing_extensions` runs at the end of a
+ * successful `engine_start_locked`, while the lock is held and while the registry
+ * is certainly intact, and this function only copies that finished answer. */
+VPHP_API const char *vphp_missing_extensions(size_t *out_len) {
+    if (out_len) {
+        *out_len = g_missing_len;
+    }
+    return g_missing;
+}
+
+/* Fill `g_missing` from the host's declared extensions and the live registry.
+ *
+ * Called exactly once, from the end of a successful `engine_start_locked`, while
+ * `g_engine_lock` is held. Not exported: reading the registry is only safe while
+ * the engine owns it, and the whole point of the snapshot is that callers never
+ * touch the registry themselves. */
+static void snapshot_missing_extensions(void) {
+    size_t used = 0;
+    g_missing[0] = '\0';
+
+    const char *cursor = g_ini;
+    while (*cursor) {
+        const char *line_end = strchr(cursor, '\n');
+        if (!line_end) {
+            line_end = cursor + strlen(cursor);
+        }
+        size_t line_len = (size_t)(line_end - cursor);
+
+        /* `extension = foo` with spaces is legal ini, so the key is matched after
+         * trimming both sides rather than at column zero. */
+        const char *key = cursor;
+        const char *key_end = cursor + line_len;
+        while (key < key_end && (*key == ' ' || *key == '\t')) {
+            key++;
+        }
+        if ((size_t)(key_end - key) > strlen("extension=")) {
+            const size_t key_len = strlen("extension");
+            if (strncmp(key, "extension", key_len) == 0) {
+                const char *name = key + key_len;
+                while (name < key_end && (*name == ' ' || *name == '\t')) {
+                    name++;
+                }
+                if (name < key_end && *name == '=') {
+                    name++;
+                    while (name < key_end && (*name == ' ' || *name == '\t')) {
+                        name++;
+                    }
+                    const char *value_end = key_end;
+                    while (value_end > name &&
+                           (value_end[-1] == ' ' || value_end[-1] == '\t' || value_end[-1] == '\r')) {
+                        value_end--;
+                    }
+                    /* Quoted values are legal and the quotes are not part of the name. */
+                    if (value_end - name >= 2 && (*name == '"' || *name == '\'')
+                        && value_end[-1] == *name) {
+                        name++;
+                        value_end--;
+                    }
+                    /* A bare file name, a path, and a `php_x.so`/`php_x.dll`
+                     * spelling all mean the same module, so the comparison uses the
+                     * module name PHP would register. */
+                    for (const char *slash = value_end; slash > name; slash--) {
+                        if (slash[-1] == '/' || slash[-1] == '\\') {
+                            name = slash;
+                            break;
+                        }
+                    }
+                    const char *stem_end = value_end;
+                    static const char *const suffixes[] = {".dll", ".so", ".dylib"};
+                    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+                        size_t suffix_len = strlen(suffixes[i]);
+                        if ((size_t)(stem_end - name) > suffix_len) {
+                            const char *tail = stem_end - suffix_len;
+                            int same = 1;
+                            for (size_t c = 0; c < suffix_len; c++) {
+                                if (ascii_lower(tail[c]) != suffixes[i][c]) {
+                                    same = 0;
+                                    break;
+                                }
+                            }
+                            if (same) {
+                                stem_end = tail;
+                                break;
+                            }
+                        }
+                    }
+                    if ((size_t)(stem_end - name) > 4
+                        && ascii_lower(name[0]) == 'p' && ascii_lower(name[1]) == 'h'
+                        && ascii_lower(name[2]) == 'p' && name[3] == '_') {
+                        name += 4;
+                    }
+
+                    const size_t name_len = (size_t)(stem_end - name);
+                    if (name_len > 0 && name_len < 128) {
+                        char lower[128];
+                        for (size_t c = 0; c < name_len; c++) {
+                            lower[c] = ascii_lower(name[c]);
+                        }
+                        if (!zend_hash_str_exists(&module_registry, lower, name_len)) {
+                            /* `sizeof` on the array, not on a pointer to it: this
+                             * was briefly `sizeof(missing)` after `missing` became
+                             * an alias for `g_missing`, which is 8, so every name
+                             * was silently dropped and the check never fired. */
+                            size_t room = sizeof(g_missing) > used + name_len + 2
+                                              ? sizeof(g_missing) - used - 2
+                                              : 0;
+                            if (room >= name_len) {
+                                if (used > 0) {
+                                    g_missing[used++] = '\n';
+                                }
+                                memcpy(g_missing + used, lower, name_len);
+                                used += name_len;
+                                g_missing[used] = '\0';
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cursor = line_end;
+        if (*cursor == '\n') {
+            cursor++;
+        }
+    }
+
+    g_missing_len = used;
 }
 
 /* ============================================================ worker mode ============================================================ */

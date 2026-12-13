@@ -85,6 +85,13 @@ drop(thread);
 engine.stop();
 ```
 
+Two diagnostics answers are worth knowing about, because neither is obvious from the calls above:
+`response.log` carries the request's PHP error-log lines (the crate seeds `log_errors=1`, so it is not
+empty without being asked), and `Engine::start` **fails** with `Error::ExtensionNotLoaded` when an
+extension named in the ini did not load. `Engine::lifecycle_log` is where a startup message goes —
+including the ones PHP would otherwise write into a response body. See
+[Diagnostics arrive without being asked for](#diagnostics-arrive-without-being-asked-for-and-that-took-two-fixes).
+
 The API encodes two rules rather than documenting them:
 
 - **One engine per process.** `Engine::start` twice is an error. `Engine` is neither `Send` nor
@@ -618,6 +625,44 @@ observation *is* the exit status:
 Verified that the suite can fail for the right reason: disabling `abort()` in the fixture fails exactly
 the abort case and nothing else. The `bailout` row is what gives the fatal rows their meaning — one
 contained, the others not, and the difference is the documented boundary rather than an accident.
+
+### Diagnostics arrive without being asked for, and that took two fixes
+
+Two defects lived in the gaps between "PHP worked" and "an operator could find out why it did not":
+
+**The request log was empty by default.** `vphp_request_log` is documented as PHP's error-log lines for
+the request, and PHP's compiled-in default is `log_errors=0` — so nothing ever reached it. Measured:
+`trigger_error('…', E_USER_WARNING)` with no host ini produced `log=""` and the warning rendered into
+the body. A host that had not been told to set `log_errors` had no diagnostics at all.
+
+**A startup failure was written into a response body.** `display_startup_errors=1` means a shared
+extension that fails at module startup is *displayed*, "display" for a SAPI means `ub_write`, and no
+request is open at that moment. Measured with a real 8.4 extension under this 8.5 engine: PHP's
+module-API mismatch appeared as HTML at the front of the *first request's body*, in a 200.
+
+Both are fixed in the SAPI rather than in every host:
+
+- The shim seeds `log_errors=1`, `display_startup_errors=0` and `html_errors=0` *before* the host's own
+  ini lines, so a host can still override any of them — these are defaults, not policy.
+  `display_errors` deliberately stays on: a fatal in the body is what a SAPI is supposed to do.
+- Lines PHP produces outside a request go to a lifecycle buffer (`Engine::lifecycle_log`), which is
+  where a failed extension now lands instead of in a page.
+- `Engine::start` **refuses** when an extension the host declared with `extension=` did not load,
+  returning `Error::ExtensionNotLoaded` with the declared names and PHP's own explanation. A start that
+  "succeeded" while an extension quietly did not load is the worst shape of this failure: the engine is
+  up, requests are served, and the application dies later on a missing function.
+
+The check reads `module_registry` rather than matching PHP's message text, so it is a hash lookup and
+survives PHP changing its wording. `zend_extension=` is deliberately not checked: a Zend extension
+registers under its declared name (`Zend OPcache`), not its file name, so comparing the ini value would
+report a false miss for a good configuration — and a false "your extension did not load" is worse than
+no check.
+
+`tests/diagnostics.rs` holds all of it down, each case in a subprocess because the engine is one per
+process. `tests/fixtures/volucer_mismatch.c` is a real extension that declares an impossible
+`zend_api`, so the mismatch is exercised on every platform rather than only where a second PHP tree
+happens to exist. Verified both ways: removing `log_errors=1` fails the log case with `log=""` (the
+original defect exactly), and skipping the registry check lets the mismatch start.
 
 ### Why CI runs the engine twice, and one run is different
 

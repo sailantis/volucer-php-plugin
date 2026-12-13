@@ -283,6 +283,46 @@ VPHP_API int vphp_response_header(size_t index,
 VPHP_API const char *vphp_request_log(size_t *out_len);
 VPHP_API int vphp_request_had_fatal(void);
 
+/* What PHP reported OUTSIDE any request: module startup, a shared extension that
+ * would not load, and module shutdown. Newline-joined, "". When empty.
+ *
+ * # Why this is separate from vphp_request_log
+ *
+ * A startup failure has no request to belong to, and before this existed it had
+ * nowhere to go at all. PHP's compiled-in defaults display such a message
+ * instead of logging it, and "display" for a SAPI means `ub_write` — the
+ * response buffer. Measured on a real 8.4 extension under an 8.5 engine: the
+ * module-API mismatch was captured into the *next request's body* as HTML.
+ *
+ * This SAPI therefore seeds `log_errors=1` and `display_startup_errors=0`
+ * before module startup (see VPHP_INI_DEFAULTS in volucer_php.c), which routes
+ * the line here instead. It accumulates for the process and is never cleared by
+ * a request, so a host can report "this engine never loaded the extension you
+ * declared" at any point. */
+VPHP_API const char *vphp_lifecycle_log(size_t *out_len);
+
+/* The names the host declared with `extension=` that the engine did NOT
+ * register, one per line, ""-terminated when every one of them loaded.
+ *
+ * Empty in the ordinary case, including when the host declared none.
+ *
+ * # Why this exists
+ *
+ * A start that "succeeds" while an extension quietly did not load is the worst
+ * shape of this failure: the engine is running, requests are served, and the
+ * application dies later on a missing function. The lifecycle log has PHP's own
+ * explanation, but it is text PHP owns; `module_registry` is the authoritative
+ * answer and it is a hash lookup.
+ *
+ * `zend_extension=` is deliberately not checked — a Zend extension registers
+ * under its declared name (`Zend OPcache`), not its file name, so comparing the
+ * ini value with the registry would report a false miss for a good
+ * configuration.
+ *
+ * Only usable after a successful start, because the registry does not exist
+ * before one. */
+VPHP_API const char *vphp_missing_extensions(size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

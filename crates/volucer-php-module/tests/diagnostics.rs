@@ -1,0 +1,360 @@
+//! Prove the diagnostics an operator actually needs are present, rather than only described.
+//!
+//! Two defects lived here, and both were invisible because nothing asserted on them:
+//!
+//! 1. **The request log was empty by default.** `vphp_request_log` is documented as "PHP's own
+//!    error-log lines produced during this request", and with PHP's compiled-in `log_errors=0`
+//!    nothing ever reached it. A host that had not been told to set `log_errors` got no diagnostics
+//!    at all, and the warning was rendered into the body instead.
+//!
+//! 2. **A startup failure was written into a response body.** A shared extension that fails during
+//!    module startup is *displayed* under PHP's defaults, "displayed" means `ub_write` for a SAPI, and
+//!    no request is open at that moment -- so the text landed in the body of the *next* request, as
+//!    HTML, in a 200. An operator saw a page with a warning glued to it and no way to tell which
+//!    request caused it.
+//!
+//! The fix is a seeded ini (see `VPHP_INI_DEFAULTS` in the shim) plus a registry check at startup.
+//! These tests hold both down.
+//!
+//! # Why subprocesses
+//!
+//! The engine is one per process and cannot be started twice or restarted after a refused start, so a
+//! test that wants a *different* ini needs a different process. Same shape and same reason as
+//! `extension_crash.rs` and `stop.rs`.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+/// Set in the child: which scenario to run.
+const CHILD_SCENARIO: &str = "VOLUCER_DIAGNOSTICS_SCENARIO";
+
+/// The child half. Returns `Some(())` in the parent, and never in the child -- the child always exits.
+fn run_child() -> Option<()> {
+    let scenario = std::env::var(CHILD_SCENARIO).ok()?;
+    let dir = std::env::temp_dir().join(format!("volucer-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+
+    match scenario.as_str() {
+        // **The one that used to be silent.** No host ini at all, so the shim's own defaults are all
+        // there is: a warning must still arrive in the response log.
+        "request_log" => {
+            volucer_php_ffi::Engine::set_ini_entries("").expect("empty ini is accepted");
+            let engine = volucer_php_ffi::Engine::start().expect("engine starts");
+            let thread = engine.attach().expect("attach");
+            let script = dir.join("warning.php");
+            std::fs::write(
+                &script,
+                "<?php\ntrigger_error('a distinctive warning', E_USER_WARNING);\necho 'ok';\n",
+            )
+            .expect("script");
+            let response = thread
+                .execute(
+                    &script,
+                    &volucer_php_ffi::Request {
+                        method: "GET",
+                        uri: "/warning.php",
+                        query_string: "",
+                        content_type: None,
+                        cookie: None,
+                        body: b"",
+                        server: vec![],
+                        timeout: Some(10),
+                    },
+                )
+                .expect("request runs");
+            println!("LOG:{:?}", response.log);
+            println!("BODY:{:?}", String::from_utf8_lossy(&response.body));
+            drop(thread);
+            engine.stop();
+        }
+
+        // **The one that used to refuse nothing.** An extension that is declared and does not load
+        // must fail the start, naming it, instead of leaving the engine running.
+        "mismatched_extension" => {
+            let ext_dir = PathBuf::from(std::env::var_os("VOLUCER_DIAG_EXT_DIR").expect("ext dir"));
+            let name = std::env::var("VOLUCER_DIAG_EXT_NAME").expect("ext name");
+            volucer_php_ffi::Engine::set_ini_entries(&format!(
+                "extension_dir={}\nextension={name}\n",
+                ext_dir.display()
+            ))
+            .expect("ini accepted");
+            match volucer_php_ffi::Engine::start() {
+                Ok(engine) => {
+                    eprintln!("the engine started despite {name} not loading");
+                    engine.stop();
+                    std::process::exit(4);
+                }
+                Err(err) => {
+                    println!("ERR:{err}");
+                    // The engine must not be left running behind a refused start: a later `start` in
+                    // this process has to be able to try again.
+                    match volucer_php_ffi::Engine::start() {
+                        Ok(engine) => {
+                            println!("RESTART:ok");
+                            engine.stop();
+                        }
+                        Err(second) => println!("RESTART:{second}"),
+                    }
+                }
+            }
+        }
+
+        // A declared extension that *does* load must not be reported as missing: a false positive here
+        // would make the check unusable. Uses an extension the SDK ships.
+        "loaded_extension" => {
+            let ext_dir = PathBuf::from(std::env::var_os("VOLUCER_DIAG_EXT_DIR").expect("ext dir"));
+            let name = std::env::var("VOLUCER_DIAG_EXT_NAME").expect("ext name");
+            volucer_php_ffi::Engine::set_ini_entries(&format!(
+                "extension_dir={}\nextension={name}\n",
+                ext_dir.display()
+            ))
+            .expect("ini accepted");
+            match volucer_php_ffi::Engine::start() {
+                Ok(engine) => {
+                    println!("STARTED");
+                    // A healthy start must produce no lifecycle noise: a diagnostic that fires on a
+                    // working configuration is one an operator learns to ignore.
+                    println!("LIFECYCLE:{:?}", volucer_php_ffi::Engine::lifecycle_log());
+                    engine.stop();
+                }
+                Err(err) => {
+                    eprintln!("the engine refused a working extension: {err}");
+                    std::process::exit(5);
+                }
+            }
+        }
+
+        other => {
+            eprintln!("unknown scenario {other}");
+            std::process::exit(6);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(())
+}
+
+/// The parent's view of one child run.
+struct Child {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Child {
+    /// The value printed after `marker` in the child's output.
+    ///
+    /// Searched by substring rather than line: libtest prefixes the child's captured output with
+    /// `test the_child_runs_one_scenario ... `, so a `starts_with` check never matches. Measured the
+    /// hard way -- the first version of this file did exactly that and reported "no LOG line" while
+    /// the LOG line was right there in the message.
+    fn marker(&self, marker: &str) -> Option<&str> {
+        let at = self.stdout.find(marker)? + marker.len();
+        let rest = &self.stdout[at..];
+        Some(rest.split('\n').next().unwrap_or(""))
+    }
+}
+
+fn run(scenario: &str, env: &[(&str, &str)]) -> Child {
+    if run_child().is_some() {
+        panic!("this is the parent; the child is a separate process");
+    }
+    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+    // Exactly one test by name, so the child does not start a second engine from a second test.
+    command
+        .args([
+            "--exact",
+            "the_child_runs_one_scenario",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_SCENARIO, scenario)
+        .env_remove("VOLUCER_REQUIRE_PHP");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("the child runs");
+    Child {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// The entry point every child process is spawned into.
+///
+/// The name is arbitrary; what matters is that the parent asks for exactly this one test, because a
+/// child that ran the whole file would start a second engine and fail for an unrelated reason. That
+/// mistake is recorded in `extension_crash.rs`, which learned it the hard way.
+#[test]
+fn the_child_runs_one_scenario() {
+    if run_child().is_none() {
+        // In the parent this test is a no-op; the cases below do the work.
+    }
+}
+
+/// A warning reaches the request log with **no** host ini.
+///
+/// This is the regression test for `log_errors=0`. Before the seeded default the assertion on the log
+/// failed and the warning was in the body, which is exactly what the `BODY:` line here records.
+#[test]
+fn a_warning_reaches_the_request_log_without_any_host_ini() {
+    let child = run("request_log", &[]);
+    assert_eq!(child.status, Some(0), "child failed:\n{}", child.stderr);
+    let log_line = child
+        .marker("LOG:")
+        .unwrap_or_else(|| panic!("no LOG line in:\n{}", child.stdout));
+    assert!(
+        log_line.contains("a distinctive warning"),
+        "the warning must reach the log with no host ini: {log_line}"
+    );
+    assert!(
+        log_line.contains("Warning"),
+        "the log line must say what kind of message it was: {log_line}"
+    );
+}
+
+/// An extension that is declared and does not load fails the start, and names itself.
+#[test]
+fn a_declared_extension_that_did_not_load_refuses_the_start() {
+    let Some((dir, name)) = mismatch_extension() else {
+        return;
+    };
+    let dir = dir.display().to_string();
+    let child = run(
+        "mismatched_extension",
+        &[
+            ("VOLUCER_DIAG_EXT_DIR", &dir),
+            ("VOLUCER_DIAG_EXT_NAME", &name),
+        ],
+    );
+    assert_eq!(
+        child.status,
+        Some(0),
+        "the child must report the refusal rather than exiting abnormally:\n{}\n{}",
+        child.stdout,
+        child.stderr
+    );
+    let err = child
+        .marker("ERR:")
+        .unwrap_or_else(|| panic!("the start was not refused:\n{}", child.stdout));
+    assert!(
+        err.contains(&name),
+        "the error must name the extension that failed, got {err}"
+    );
+    // PHP's own sentence is what distinguishes a wrong module API from a missing file, so it has to
+    // survive into the error rather than being replaced by a generic message.
+    assert!(
+        err.contains("module API") || err.contains("Unable to load") || err.contains("initialize"),
+        "PHP's explanation must reach the error, got {err}"
+    );
+    // A refused start must leave nothing running, or the process can never start an engine again.
+    let restart = child
+        .marker("RESTART:")
+        .unwrap_or_else(|| panic!("no restart line in:\n{}", child.stdout));
+    assert!(
+        !restart.contains("already running"),
+        "a refused start must not leave an engine running: {restart}"
+    );
+}
+
+/// An extension that *does* load is not reported as missing.
+///
+/// The check would be worse than nothing if it fired on a working configuration, and the name
+/// normalisation here (a bare name, a `php_x.dll` spelling, a path) is where that could go wrong.
+#[test]
+fn a_declared_extension_that_loaded_is_not_refused() {
+    let Some((dir, name)) = working_extension() else {
+        return;
+    };
+    let child = run(
+        "loaded_extension",
+        &[
+            ("VOLUCER_DIAG_EXT_DIR", &dir),
+            ("VOLUCER_DIAG_EXT_NAME", &name),
+        ],
+    );
+    assert_eq!(
+        child.status,
+        Some(0),
+        "a working extension must not be refused:\n{}\n{}",
+        child.stdout,
+        child.stderr
+    );
+    assert!(
+        child.stdout.contains("STARTED"),
+        "the engine must start with a working extension:\n{}",
+        child.stdout
+    );
+    let lifecycle = child
+        .marker("LIFECYCLE:")
+        .unwrap_or_else(|| panic!("no LIFECYCLE line in:\n{}", child.stdout));
+    assert_eq!(
+        lifecycle, "\"\"",
+        "a healthy start must report nothing, so a real problem stands out: {lifecycle}"
+    );
+}
+
+/// The fixture whose only job is to be refused, and the name PHP knows it by.
+///
+/// Built by `build.rs` into `OUT_DIR` and published as a *file name*, because an absolute path in
+/// `rustc-env` becomes part of cargo's fingerprint and a restored cache would point at a directory
+/// that does not exist on this machine.
+///
+/// This replaced a search across the developer's own PHP trees for an extension built against a
+/// different module API. That worked on one machine and skipped everywhere else — and a skip that
+/// reports `ok` is the defect this repository keeps finding.
+fn mismatch_extension() -> Option<(PathBuf, String)> {
+    if !volucer_php_ffi::LINKED {
+        volucer_php_ffi::require_engine_or_skip("this build has no engine");
+        return None;
+    }
+    let dir = option_env!("OUT_DIR").map(PathBuf::from)?;
+    let Some(name) = option_env!("VOLUCER_MISMATCH_EXTENSION") else {
+        volucer_php_ffi::require_engine_or_skip(
+            "the mismatch fixture was not built, so the refusal cannot be exercised",
+        );
+        return None;
+    };
+    if !dir.join(name).is_file() {
+        volucer_php_ffi::require_engine_or_skip("the mismatch fixture is not on disk");
+        return None;
+    }
+    // The name PHP registers, which is the fixture's own `volucer_mismatch`.
+    Some((dir, "volucer_mismatch".to_string()))
+}
+
+/// An extension directory whose extensions match this engine, and one name from it.
+fn working_extension() -> Option<(String, String)> {
+    if !volucer_php_ffi::LINKED {
+        volucer_php_ffi::require_engine_or_skip("this build has no engine");
+        return None;
+    }
+    let sdk = std::env::var_os("PHP_SDK_PATH").map(PathBuf::from)?;
+    let ext_dir = sdk.join("ext");
+    if !ext_dir.is_dir() {
+        volucer_php_ffi::require_engine_or_skip("the SDK ships no extension directory");
+        return None;
+    }
+    for entry in std::fs::read_dir(&ext_dir).ok()?.filter_map(Result::ok) {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("dll"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        // A few bundled DLLs are not loadable PHP extensions (`php8ts.dll` is the engine), so the
+        // prefix is the filter rather than the extension alone.
+        let Some(name) = stem.strip_prefix("php_") else {
+            continue;
+        };
+        return Some((ext_dir.display().to_string(), name.to_string()));
+    }
+    volucer_php_ffi::require_engine_or_skip("the SDK's extension directory holds no extension");
+    None
+}
