@@ -1029,6 +1029,25 @@ What it compares, and why each one needs the loaded module:
 engine check, so a package whose module failed for any *other* reason came back "consistent". Caught
 by verifying a package whose engine closure was incomplete.
 
+### A Windows extension must be linked with the engine's toolset, or older
+
+PHP reads `MajorLinkerVersion`/`MinorLinkerVersion` from a module's PE header before loading it
+(`win32/winutil.c`, `php_win32_image_compatible`) and refuses one linked with a **newer** toolset than
+the core, because VS 2015-2022 are forward compatible only. The PHP 8.5.13 engine records
+`PHP_LINKER_MAJOR 14` / `PHP_LINKER_MINOR 44`, so an extension built with a later toolset does not load
+at all:
+
+```
+Can't load module 'php_volucer_probe.dll' as it's linked with 14.52, but the core is linked with 14.44
+```
+
+This matters beyond test fixtures — it is a packaging constraint. Building extensions for this engine
+on a machine whose default toolset has moved on produces artifacts the engine silently refuses, and the
+message names a toolset rather than a mistake. `volucer-php-module`'s build script therefore reads the
+linker version out of the engine DLL's own header and passes the newest installed MSVC at or below it
+as `VCToolsVersion`, which is what `cc` honours; the fixture and any future extension build can do the
+same. The engine's header stays the authority, so this follows the engine rather than a pinned image.
+
 The ABI header (`crates/volucer-php-module/shim/volucer_php_module.h`) is the shared artifact, and it
 is deliberately the *only* one: a host that includes it needs no PHP headers, no PHP libraries and no
 matching compiler.
