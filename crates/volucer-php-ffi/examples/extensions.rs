@@ -8,12 +8,23 @@
 //! Point `VOLUCER_TEST_EXTENSION_DIR` at a directory containing a compiled extension; the small
 //! `dltest` fixture used by the crate's own probes will do.
 //!
+//! # An extension that is not there is a result, not a failure
+//!
+//! This reports `loaded=0` when the extension is absent, and that is the documented shape: on a
+//! machine with no extension to test there is nothing to say beyond "no". It became a panic when
+//! `Engine::start` started refusing a declared extension that did not load, which is correct for a
+//! *host* and wrong for *this* — the whole point here is to report whether an extension loads.
+//!
+//! So the refusal is what gets printed, rather than propagated: the names PHP did not find and, when
+//! there is one, PHP's own explanation. When the explanation is empty this says so instead of
+//! pretending the engine was healthy, because an empty explanation is itself worth seeing.
+//!
 //! Note the ordering: `extension_dir` and `extension` are `PHP_INI_SYSTEM` directives, so they can
 //! only be set before the engine starts. `Engine::set_ini` refuses them at run time, by design.
 
 use std::path::PathBuf;
 
-use volucer_php_ffi::{Engine, Request};
+use volucer_php_ffi::{Engine, Error, Request};
 
 fn main() {
     if !volucer_php_ffi::LINKED {
@@ -40,7 +51,27 @@ fn main() {
     ))
     .expect("ini entries accepted");
 
-    let engine = Engine::start().expect("engine starts");
+    let engine = match Engine::start() {
+        Ok(engine) => engine,
+        Err(Error::ExtensionNotLoaded { missing, log }) => {
+            // Reported rather than propagated: this example exists to say whether an extension
+            // loads, so "this one did not" is its answer. The names come from the engine's registry
+            // check and the log is PHP's own sentence -- including when that sentence is empty,
+            // which is a fact about the run rather than something to paper over.
+            println!("missing:  {}", missing.join(", "));
+            println!(
+                "log:      {}",
+                if log.trim().is_empty() {
+                    "(empty: PHP recorded no explanation for this failure)"
+                } else {
+                    log.trim()
+                }
+            );
+            println!("loaded=0");
+            return;
+        }
+        Err(err) => panic!("engine starts: {err}"),
+    };
     let thread = engine.attach().expect("attach");
 
     let script = dir.join("probe.php");
