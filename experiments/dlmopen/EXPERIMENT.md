@@ -152,7 +152,19 @@ no pipe exists to break; `verify-guard.sh` proves it still says "missing" for a 
 ./tls-offsets.sh
 ./tsrm-cache.sh
 ./fault-detail.sh
+./sapi-struct.sh
+
+# and the two that check the build script's own guard rather than the engines
+./verify-guard.sh
+./guard-on-real-engines.sh
 ```
+
+`sapi-struct.sh` is the one that turned "the second engine crashes" into "the second engine crashes on a
+field that does not exist in both versions": 8.5 added `pre_request_init` to `sapi_module_struct`, and a
+positional initializer that is one short shifts every callback after the gap. That is a real hazard for a
+shim built against more than one engine, and it is *not* the cause here — this shim compiled against 8.4
+initializes 8.4's fields — but it is the first thing to check before blaming the loader, which is why the
+probe is kept.
 
 `run.sh` and the probes expect `$HOME/php-sdk-8.5.13/php` and `$HOME/php-sdk-8.4.24/php`; both are
 overridable through `SDK_A`/`SDK_B`. Nothing here is in the workspace's build graph, which is deliberate:
