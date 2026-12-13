@@ -651,6 +651,13 @@ Both are fixed in the SAPI rather than in every host:
   returning `Error::ExtensionNotLoaded` with the declared names and PHP's own explanation. A start that
   "succeeded" while an extension quietly did not load is the worst shape of this failure: the engine is
   up, requests are served, and the application dies later on a missing function.
+- `Engine::lifecycle_report` is the engine's own account of the boundary, and it is deliberately not
+  the same thing as the log: `started php 8.5.13, module api 20250925, zts, 31 modules loaded`, one
+  `declared extension did not load:` line per casualty, then `stopped php 8.5.13, 31 modules shut
+  down` — or `… with a bailout during module shutdown, so later modules never ran`. It is never
+  cleared, so it can be read *after* the stop, which is the only moment a supervisor can ask. This is
+  the half PHP cannot answer: a clean shutdown reports nothing at all, so without it "no news" and
+  "the stop never ran" look identical.
 
 The check reads `module_registry` rather than matching PHP's message text, so it is a hash lookup and
 survives PHP changing its wording. `zend_extension=` is deliberately not checked: a Zend extension
@@ -663,6 +670,13 @@ process. `tests/fixtures/volucer_mismatch.c` is a real extension that declares a
 `zend_api`, so the mismatch is exercised on every platform rather than only where a second PHP tree
 happens to exist. Verified both ways: removing `log_errors=1` fails the log case with `log=""` (the
 original defect exactly), and skipping the registry check lets the mismatch start.
+
+CI then caught a third defect, in the test rather than the engine: every case needs a real
+interpreter, and the plain `CI` job builds the stub module, where `set_ini_entries` returns `-1`. The
+panic read as "empty ini is rejected" rather than "no engine here", and it was invisible locally
+because a developer's machine always has one. The child now guards on `LINKED` the way every other
+engine suite does, and prints its skip on **stdout** — the parent inspects stdout, and a skip on
+stderr is invisible to it.
 
 ### Why CI runs the engine twice, and one run is different
 

@@ -335,6 +335,8 @@ mod ffi {
         pub fn request_had_fatal() -> c_int;
         #[link_name = "vphp_lifecycle_log"]
         pub fn lifecycle_log(out_len: *mut usize) -> *const c_char;
+        #[link_name = "vphp_lifecycle_report"]
+        pub fn lifecycle_report(out_len: *mut usize) -> *const c_char;
         #[link_name = "vphp_missing_extensions"]
         pub fn missing_extensions(out_len: *mut usize) -> *const c_char;
 
@@ -401,6 +403,9 @@ mod stub {
         0
     }
     pub extern "C" fn lifecycle_log(_out_len: *mut usize) -> *const c_char {
+        std::ptr::null()
+    }
+    pub extern "C" fn lifecycle_report(_out_len: *mut usize) -> *const c_char {
         std::ptr::null()
     }
     pub extern "C" fn missing_extensions(_out_len: *mut usize) -> *const c_char {
@@ -475,6 +480,7 @@ mod shim {
         response_header_count() -> usize,
         request_had_fatal() -> c_int,
         lifecycle_log(out_len: *mut usize) -> *const c_char,
+        lifecycle_report(out_len: *mut usize) -> *const c_char,
         missing_extensions(out_len: *mut usize) -> *const c_char,
     }
 
@@ -615,42 +621,68 @@ mod shim {
 
     /// Copy the lines PHP produced outside any request out of the shim's buffer.
     pub fn lifecycle_text() -> String {
-        let mut len = 0usize;
-        // SAFETY: same contract as the request log: the shim owns the buffer and this copies it.
+        // `len` lives inside the `php_linked` block so the stub build has no unused `mut`, which the
+        // plain `CI` job compiles and would otherwise warn about.
         #[cfg(php_linked)]
-        unsafe {
-            let ptr = super::ffi::lifecycle_log(&mut len);
-            if ptr.is_null() || len == 0 {
-                String::new()
-            } else {
-                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-                String::from_utf8_lossy(bytes).into_owned()
+        {
+            let mut len = 0usize;
+            // SAFETY: same contract as the request log: the shim owns the buffer and this copies it.
+            unsafe {
+                let ptr = super::ffi::lifecycle_log(&mut len);
+                if ptr.is_null() || len == 0 {
+                    String::new()
+                } else {
+                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                    String::from_utf8_lossy(bytes).into_owned()
+                }
             }
         }
         #[cfg(not(php_linked))]
         {
-            let _ = len;
             String::new()
         }
     }
 
     /// The declared extension names the engine did not register, one per line.
     pub fn missing_extension_names() -> String {
-        let mut len = 0usize;
-        // SAFETY: the shim owns the buffer and this copies it.
         #[cfg(php_linked)]
-        unsafe {
-            let ptr = super::ffi::missing_extensions(&mut len);
-            if ptr.is_null() || len == 0 {
-                String::new()
-            } else {
-                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-                String::from_utf8_lossy(bytes).into_owned()
+        {
+            let mut len = 0usize;
+            // SAFETY: the shim owns the buffer and this copies it.
+            unsafe {
+                let ptr = super::ffi::missing_extensions(&mut len);
+                if ptr.is_null() || len == 0 {
+                    String::new()
+                } else {
+                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                    String::from_utf8_lossy(bytes).into_owned()
+                }
             }
         }
         #[cfg(not(php_linked))]
         {
-            let _ = len;
+            String::new()
+        }
+    }
+
+    /// Copy the engine's own lifecycle report out of the shim's buffer.
+    pub fn lifecycle_report_text() -> String {
+        #[cfg(php_linked)]
+        {
+            let mut len = 0usize;
+            // SAFETY: the shim owns the buffer and this copies it.
+            unsafe {
+                let ptr = super::ffi::lifecycle_report(&mut len);
+                if ptr.is_null() || len == 0 {
+                    String::new()
+                } else {
+                    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                    String::from_utf8_lossy(bytes).into_owned()
+                }
+            }
+        }
+        #[cfg(not(php_linked))]
+        {
             String::new()
         }
     }
@@ -819,6 +851,30 @@ impl Engine {
     #[must_use]
     pub fn lifecycle_log() -> String {
         shim::lifecycle_text()
+    }
+
+    /// What the engine itself did, one line per lifecycle event.
+    ///
+    /// ```text
+    /// started php 8.5.13, module api 20250925, zts, 60 modules loaded
+    /// declared extension did not load: bz2
+    /// stopped php 8.5.13, 60 modules shut down
+    /// ```
+    ///
+    /// **[`Engine::lifecycle_log`] and this answer different questions.** That one is what PHP
+    /// *reported* — a warning, an extension that would not load. This is the **boundary**: started,
+    /// declared-but-absent, stopped. It is never cleared, so it can be read after [`Engine::stop`],
+    /// which is the only moment a supervisor can ask "did the last stop complete". PHP's own messages
+    /// say nothing when everything went well, so without this "no news" and "the stop never ran" are
+    /// indistinguishable.
+    ///
+    /// A stop that completed but had a module bail out says so, and that matters because every module
+    /// after the bailing one never ran.
+    ///
+    /// Not forwarded to the log sink: the sink belongs to PHP's error stream. Read it explicitly.
+    #[must_use]
+    pub fn lifecycle_report() -> String {
+        shim::lifecycle_report_text()
     }
 
     /// Whether the engine was built with Zend Thread Safety.

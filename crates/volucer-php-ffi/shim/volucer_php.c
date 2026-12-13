@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <setjmp.h>
 #include <limits.h>
 
@@ -159,6 +160,24 @@ static size_t g_lifecycle_cap;
  * a successful start. See snapshot_missing_extensions(). */
 static char g_missing[1024];
 static size_t g_missing_len;
+
+/* What this engine did: one line per lifecycle event, appended and never
+ * cleared.
+ *
+ * # Why this is separate from the lifecycle log
+ *
+ * `g_lifecycle` holds what PHP *reported* -- warnings, an extension that would
+ * not load. This holds what the *engine did*: it started, with this version, this
+ * module API, this many modules, and it stopped cleanly (or did not).
+ *
+ * The distinction matters after a shutdown. PHP's own messages describe the
+ * engine's inside; this is the only record of the boundary, and a supervisor
+ * asking "did the last stop complete" has nowhere else to look, because
+ * `g_lifecycle` says nothing when everything went right -- which is exactly the
+ * case where "no news" and "the stop never ran" look identical. */
+static char *g_report;
+static size_t g_report_len;
+static size_t g_report_cap;
 
 /* php.ini lines for the next engine start. PHP holds the pointer for the life
  * of the process, so this has to outlive the call.
@@ -316,6 +335,51 @@ static void lifecycle_record(const char *line) {
     g_lifecycle_len += len;
     g_lifecycle[g_lifecycle_len++] = '\n';
 }
+
+/* Append one line to the lifecycle report.
+ *
+ * Same allocator and same reasoning as lifecycle_record: the interesting moments
+ * are before the engine's allocator exists and after it is gone.
+ *
+ * Deliberately never cleared, and never forwarded to the host's log sink. The sink
+ * belongs to PHP's error stream; this is the engine's own record, read explicitly
+ * with vphp_lifecycle_report. A host that wants it in its log has the string. */
+static void report(const char *format, ...) {
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    int written = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (written <= 0) {
+        return;
+    }
+    size_t len = (size_t)written < sizeof(line) ? (size_t)written : sizeof(line) - 1;
+
+    if (g_report_len + len + 2 > g_report_cap) {
+        size_t cap = g_report_cap ? g_report_cap : 1024;
+        while (cap < g_report_len + len + 2) {
+            if (cap > SIZE_MAX / 2) {
+                return;
+            }
+            cap *= 2;
+        }
+        char *grown = realloc(g_report, cap);
+        if (!grown) {
+            return;
+        }
+        g_report = grown;
+        g_report_cap = cap;
+    }
+    memcpy(g_report + g_report_len, line, len);
+    g_report_len += len;
+    g_report[g_report_len++] = '\n';
+}
+
+/* How many modules the engine registered.
+ *
+ * Read during startup, while the registry is intact, and stored so a *stop* can
+ * report it without touching a hash that is already being destroyed. */
+static size_t g_module_count;
 
 /* ------------------------------------------------------------- SAPI hooks */
 
@@ -952,20 +1016,59 @@ static int engine_start_locked(void) {
      * for why the answer is snapshotted rather than read live by the host. */
     snapshot_missing_extensions();
 
+    /* The module count is read here for the same reason: a stop cannot count what
+     * it is tearing down. */
+    g_module_count = zend_hash_num_elements(&module_registry);
+    report("started php %s, module api %d, %s, %u module%s loaded",
+           PHP_VERSION,
+           ZEND_MODULE_API_NO,
+#ifdef ZTS
+           "zts",
+#else
+           "nts",
+#endif
+           (unsigned)g_module_count,
+           g_module_count == 1 ? "" : "s");
+    if (g_missing_len > 0) {
+        /* One line per declared-and-absent extension, so the report is greppable
+         * rather than a sentence to parse. */
+        const char *cursor = g_missing;
+        while (*cursor) {
+            const char *end = strchr(cursor, '\n');
+            size_t len = end ? (size_t)(end - cursor) : strlen(cursor);
+            report("declared extension did not load: %.*s", (int)len, cursor);
+            if (!end) {
+                break;
+            }
+            cursor = end + 1;
+        }
+    }
+
     return VPHP_OK;
 }
 
 VPHP_API void vphp_engine_stop(void) {
     if (!g_engine_running) {
+        /* Reported rather than silent: "you asked me to stop and nothing was
+         * running" is a fact about the caller, and a supervisor that restarted an
+         * engine it thought was live needs to know the difference. */
+        report("stop called with no engine running");
         return;
     }
     /* A request still open on this thread must be closed before the modules
      * go away, or its destructors run against freed module state. */
     if (g_request_active) {
+        report("stop closing a request that was still open on the engine thread");
         zend_try { php_request_shutdown(NULL); } zend_catch { } zend_end_try();
         g_request_active = 0;
     }
-    zend_try { php_module_shutdown(); } zend_catch { } zend_end_try();
+    /* The shutdown phases are each guarded, and a bailout inside one used to
+     * disappear completely -- zend_catch restores the jump buffer and falls
+     * through. Recording that it happened is the difference between "the stop
+     * completed" and "the stop completed, but a module bailed out on the way", and
+     * the second is worth knowing because the modules after it never ran. */
+    int modules_clean = 1;
+    zend_try { php_module_shutdown(); } zend_catch { modules_clean = 0; } zend_end_try();
 
     /* Safe now, and it was never the bug.
      *
@@ -991,6 +1094,12 @@ VPHP_API void vphp_engine_stop(void) {
     zend_try { sapi_shutdown(); } zend_catch { } zend_end_try();
 
     g_engine_running = 0;
+    report("stopped php %s, %u module%s shut down%s",
+           PHP_VERSION,
+           (unsigned)g_module_count,
+           g_module_count == 1 ? "" : "s",
+           modules_clean ? "" : " with a bailout during module shutdown, so later modules never ran");
+    g_module_count = 0;
 }
 
 /* ------------------------------------------------------------ thread state */
@@ -1538,6 +1647,13 @@ VPHP_API const char *vphp_lifecycle_log(size_t *out_len) {
         *out_len = g_lifecycle_len;
     }
     return g_lifecycle;
+}
+
+VPHP_API const char *vphp_lifecycle_report(size_t *out_len) {
+    if (out_len) {
+        *out_len = g_report_len;
+    }
+    return g_report;
 }
 
 /* Lowercase only A-Z, leaving every other byte alone.

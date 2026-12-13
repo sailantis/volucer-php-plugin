@@ -301,6 +301,26 @@ VPHP_API int vphp_request_had_fatal(void);
  * declared" at any point. */
 VPHP_API const char *vphp_lifecycle_log(size_t *out_len);
 
+/* What the ENGINE did: one line per lifecycle event, newline-joined, never
+ * cleared, "" before the first start.
+ *
+ *   started php 8.5.13, module api 20250925, zts, 60 modules loaded
+ *   declared extension did not load: bz2
+ *   stopped php 8.5.13, 60 modules shut down
+ *
+ * # Why this is separate from vphp_lifecycle_log
+ *
+ * That one is what PHP *reported*; this is the boundary. After a shutdown PHP's
+ * messages are all that is left, and they say nothing when the stop went well --
+ * so "no news" and "the stop never ran" look identical. This is the record that
+ * tells them apart, and it is where a supervisor finds out that a stop completed
+ * but a module bailed out on the way (in which case the modules after it never
+ * ran).
+ *
+ * Never forwarded to the log sink: the sink belongs to PHP's error stream. A host
+ * that wants these lines in its own log reads them with vphp_lifecycle_report. */
+VPHP_API const char *vphp_lifecycle_report(size_t *out_len);
+
 /* The names the host declared with `extension=` that the engine did NOT
  * register, one per line, ""-terminated when every one of them loaded.
  *

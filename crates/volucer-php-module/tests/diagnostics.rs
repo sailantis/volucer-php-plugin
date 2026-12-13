@@ -31,6 +31,21 @@ const CHILD_SCENARIO: &str = "VOLUCER_DIAGNOSTICS_SCENARIO";
 /// The child half. Returns `Some(())` in the parent, and never in the child -- the child always exits.
 fn run_child() -> Option<()> {
     let scenario = std::env::var(CHILD_SCENARIO).ok()?;
+
+    // Every scenario here needs a real interpreter, and this is the guard that makes the plain `CI`
+    // job skip instead of failing while an engine job (which sets `VOLUCER_REQUIRE_PHP=1`) fails
+    // rather than skipping. It was missing at first, and CI found it: on the stub build
+    // `set_ini_entries` returns `-1`, so the panic read as "empty ini is rejected" rather than "no
+    // engine here" — a locally invisible failure, because a developer's machine always has one.
+    if !volucer_php_ffi::LINKED {
+        volucer_php_ffi::require_engine_or_skip("this build has no PHP engine");
+        // Printed to **stdout**, because that is what the parent inspects. A skip on stderr is
+        // invisible to it and the parent then reports "no LOG line" -- which is what happened when
+        // this first went to `eprintln!`.
+        println!("skipped: this build has no PHP engine");
+        std::process::exit(0);
+    }
+
     let dir = std::env::temp_dir().join(format!("volucer-diag-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
@@ -125,6 +140,23 @@ fn run_child() -> Option<()> {
             }
         }
 
+        // The engine's own account of what it did, read *after* the stop -- the only moment a
+        // supervisor can ask, and the case PHP's own log cannot answer because a clean shutdown
+        // reports nothing at all.
+        "report" => {
+            let engine = volucer_php_ffi::Engine::start().expect("engine starts");
+            println!(
+                "BEFORE:{}",
+                volucer_php_ffi::Engine::lifecycle_report().trim_end()
+            );
+            drop(engine.attach().expect("attach"));
+            engine.stop();
+            println!(
+                "AFTER:{}",
+                volucer_php_ffi::Engine::lifecycle_report().trim_end()
+            );
+        }
+
         other => {
             eprintln!("unknown scenario {other}");
             std::process::exit(6);
@@ -134,7 +166,6 @@ fn run_child() -> Option<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Some(())
 }
-
 /// The parent's view of one child run.
 struct Child {
     status: Option<i32>,
@@ -143,6 +174,24 @@ struct Child {
 }
 
 impl Child {
+    /// Whether the child reported that it could not run, rather than running.
+    ///
+    /// Matched against both streams because libtest's capture moves a child's prints around; the
+    /// parent must never read "the marker is missing" as "the behaviour is missing".
+    fn skipped(&self) -> bool {
+        self.stdout.contains("skipped:") || self.stderr.contains("skipped:")
+    }
+
+    /// Everything printed after `marker`, to the end of the child's output.
+    ///
+    /// Needed for a multi-line value — the lifecycle report is one line per event — where
+    /// [`marker`](Self::marker) would return only the first line and the assertion would then be
+    /// looking at the wrong half of a correct report.
+    fn tail(&self, marker: &str) -> Option<&str> {
+        let at = self.stdout.find(marker)? + marker.len();
+        Some(&self.stdout[at..])
+    }
+
     /// The value printed after `marker` in the child's output.
     ///
     /// Searched by substring rather than line: libtest prefixes the child's captured output with
@@ -201,6 +250,10 @@ fn the_child_runs_one_scenario() {
 #[test]
 fn a_warning_reaches_the_request_log_without_any_host_ini() {
     let child = run("request_log", &[]);
+    if child.skipped() {
+        volucer_php_ffi::require_engine_or_skip("the child had no engine");
+        return;
+    }
     assert_eq!(child.status, Some(0), "child failed:\n{}", child.stderr);
     let log_line = child
         .marker("LOG:")
@@ -229,6 +282,10 @@ fn a_declared_extension_that_did_not_load_refuses_the_start() {
             ("VOLUCER_DIAG_EXT_NAME", &name),
         ],
     );
+    if child.skipped() {
+        volucer_php_ffi::require_engine_or_skip("the child had no engine");
+        return;
+    }
     assert_eq!(
         child.status,
         Some(0),
@@ -259,8 +316,58 @@ fn a_declared_extension_that_did_not_load_refuses_the_start() {
     );
 }
 
-/// An extension that *does* load is not reported as missing.
+/// The engine's own lifecycle report says what started and what stopped.
 ///
+/// This is the half PHP cannot answer. When a shutdown goes well PHP reports nothing at all, so "no
+/// news" and "the stop never ran" look identical; the report is what distinguishes them.
+#[test]
+fn the_lifecycle_report_says_what_started_and_what_stopped() {
+    let child = run("report", &[]);
+    if child.skipped() {
+        volucer_php_ffi::require_engine_or_skip("the child had no engine");
+        return;
+    }
+    assert_eq!(child.status, Some(0), "child failed:\n{}", child.stderr);
+
+    let before = child
+        .marker("BEFORE:")
+        .unwrap_or_else(|| panic!("no BEFORE line in:\n{}", child.stdout));
+    assert!(
+        before.contains("started php"),
+        "the report must record the start: {before}"
+    );
+    assert!(
+        before.contains("modules loaded"),
+        "the report must say how many modules came up: {before}"
+    );
+    assert!(
+        !before.contains("stopped"),
+        "nothing has stopped yet at that point: {before}"
+    );
+
+    // Read after `stop`, which is the moment that matters: the buffer is not cleared by shutting
+    // down, so one reading carries the whole story.
+    //
+    // `tail` rather than `marker`: the report is several lines, and `marker` stops at the first one.
+    // That is how this assertion first failed — on a correct report whose second line was the stop.
+    let after = child
+        .tail("AFTER:")
+        .unwrap_or_else(|| panic!("no AFTER line in:\n{}", child.stdout));
+    assert!(
+        after.contains("stopped php"),
+        "the report must record the stop: {after}"
+    );
+    assert!(
+        after.contains("started php"),
+        "the start must survive the stop, so one reading tells the whole story: {after}"
+    );
+    assert!(
+        after.contains("shut down"),
+        "the stop must say how many modules were shut down: {after}"
+    );
+}
+
+/// An extension that *does* load is not reported as missing.
 /// The check would be worse than nothing if it fired on a working configuration, and the name
 /// normalisation here (a bare name, a `php_x.dll` spelling, a path) is where that could go wrong.
 #[test]
@@ -275,6 +382,10 @@ fn a_declared_extension_that_loaded_is_not_refused() {
             ("VOLUCER_DIAG_EXT_NAME", &name),
         ],
     );
+    if child.skipped() {
+        volucer_php_ffi::require_engine_or_skip("the child had no engine");
+        return;
+    }
     assert_eq!(
         child.status,
         Some(0),
