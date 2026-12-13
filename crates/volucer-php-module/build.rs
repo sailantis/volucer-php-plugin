@@ -176,15 +176,16 @@ fn build_probe_extension(sdk: &volucer_php_sdk::Sdk) {
         return;
     };
 
-    // `php_volucer_probe` is the name PHP resolves `extension=volucer_probe` to, so the artifact is
-    // named the way an installed extension is: `php_volucer_probe.dll` on Windows,
-    // `libphp_volucer_probe.so` elsewhere. The engine strips the prefix and suffix itself.
+    // PHP resolves `extension=volucer_probe` to a platform-specific file name, and the two platforms
+    // disagree: Windows wants `php_<name>.dll`, Unix wants plain `<name>.so` with no `lib` or `php_`
+    // prefix. Measured — the first version wrote `libphp_volucer_probe.so` on Linux and the engine
+    // reported "Unable to load dynamic library 'volucer_probe'", listing the two names it had tried.
     let output = if cfg!(windows) {
         out_dir.join("php_volucer_probe.dll")
     } else if cfg!(target_os = "macos") {
-        out_dir.join("libphp_volucer_probe.dylib")
+        out_dir.join("volucer_probe.so")
     } else {
-        out_dir.join("libphp_volucer_probe.so")
+        out_dir.join("volucer_probe.so")
     };
 
     // The linker is whatever `cc` decided on, and its environment must come with it: `cc` sets up
