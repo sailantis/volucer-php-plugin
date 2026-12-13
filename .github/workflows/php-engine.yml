@@ -143,7 +143,21 @@ jobs:
     # It also has to run on `pull_request`: the reason the Linux job cannot is the runner, and this
     # job has no runner to protect. A Windows-only regression should be caught before a merge, which
     # is exactly what the original bug was not.
-    runs-on: windows-latest
+    # **`windows-2022`, not `windows-latest`, and the reason is a compile-time check PHP performs.**
+    # `php_win32_image_compatible` (`win32/winutil.c`) reads MajorLinkerVersion/MinorLinkerVersion from
+    # the module's PE header and refuses a module linked with a *newer* toolset than the core, because
+    # VS 2015-2022 are forward compatible only. `windows-latest` currently ships MSVC 14.52 while the
+    # engine is linked with 14.44, so the extension-crash fixture — a real extension, built from source —
+    # was rejected with:
+    #
+    #   Can't load module 'php_volucer_probe.dll' as it's linked with 14.52, but the core is linked
+    #   with 14.44
+    #
+    # `windows-2022` carries 14.44.35207, which is exactly the engine's toolset. This is also the toolset
+    # PHP 8.5.13 itself was built with, so the pin is a fact about the artifact rather than a preference.
+    # If this ever breaks, the SDK's `include/main/config.w32.h` records `PHP_LINKER_MAJOR`/`MINOR`: pick
+    # an image whose MSVC is at or below it.
+    runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -190,6 +204,15 @@ jobs:
         # `--lib` explicitly and first: the module's cdylib is what the abi/conformance/worker/stop
         # suites load, and building only `--example` does not relink it.
         run: |
+          # Evict the module's build-script output before building. `Swatinem/rust-cache` restores
+          # `target/`, and cargo then *replays* the cached build-script output instead of running it —
+          # so a change to `build.rs` (the toolset the fixture is compiled with, here) has no effect and
+          # the stale `php_volucer_probe.dll` stays on disk, linked with whatever toolset the cached run
+          # used. Measured: the job kept loading a 14.52 fixture while the build script that would have
+          # pinned 14.44 never ran, and the failure read as a PHP compatibility problem rather than a
+          # cache problem.
+          Get-ChildItem "target\*\build" -Directory -Filter "volucer-php-module-*" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
           cargo build -p volucer-php-module --release --lib
           if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo build --workspace --release --all-targets
