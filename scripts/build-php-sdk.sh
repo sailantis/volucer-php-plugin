@@ -151,29 +151,71 @@ if [ -z "$ENGINE" ]; then
     exit 1
 fi
 
+# **Match against captured output, never `nm ... | grep -q`.**
+#
+# Under `set -o pipefail`, `grep -q` exits at the first match, and if `nm` has not finished writing its
+# table by then it dies of SIGPIPE (141). The pipeline's status is then 141, `!` turns that into success,
+# and this script reports a symbol as missing that is present. It is not a race that resolves in favour of
+# the correct answer: measured 10/10 false negatives against both a 20,801-symbol and a 15,935-symbol
+# engine, because either is far larger than one pipe buffer. So the assertion below failed on every real
+# engine it was ever pointed at -- the two SDKs on this machine were built before the assertion existed,
+# which is the only reason they exist.
+#
+# Capturing the table once removes the pipe entirely, and is also what keeps `-D` from being dropped:
+# the dynamic table is what `dlsym` sees, the full table is what a static archive has.
+DYNAMIC_SYMBOLS=
+FULL_SYMBOLS=
+dynamic_symbols() {
+    if [ -z "$DYNAMIC_SYMBOLS" ]; then
+        DYNAMIC_SYMBOLS=$(nm -D --defined-only "$ENGINE" 2>/dev/null)
+    fi
+    printf '%s\n' "$DYNAMIC_SYMBOLS"
+}
+full_symbols() {
+    if [ -z "$FULL_SYMBOLS" ]; then
+        FULL_SYMBOLS=$(nm --defined-only "$ENGINE" 2>/dev/null)
+    fi
+    printf '%s\n' "$FULL_SYMBOLS"
+}
+
 for symbol in php_embed_init php_embed_shutdown; do
-    if ! nm --defined-only "$ENGINE" 2>/dev/null | grep -q " $symbol\$"; then
+    # The dynamic table for a shared engine (that is what the loader resolves), the full one otherwise.
+    # The capture is into a variable rather than a condition on a pipeline, because a condition would read
+    # `grep -q` again: `|| true` covers "no match", and reading the whole table means nothing upstream can
+    # be killed early.
+    if [ "$MODE" = "shared" ]; then
+        match=$(dynamic_symbols | grep -E " $symbol\$" || true)
+    else
+        match=$(full_symbols | grep -E " $symbol\$" || true)
+    fi
+    if [ -z "$match" ]; then
         echo "missing embed symbol $symbol in $ENGINE"
         exit 1
     fi
 done
 
 if [ "$MODE" = "shared" ]; then
-    if ! nm -D --defined-only "$ENGINE" | grep -q ' tsrm_get_ls_cache$'; then
+    if [ -z "$(dynamic_symbols | grep -E ' tsrm_get_ls_cache$' || true)" ]; then
         echo "warning: $ENGINE does not export tsrm_get_ls_cache; is this really shared?"
     fi
     # What the module needs, checked here so a broken SDK fails at build time
     # rather than at an operator's first extension load. A module is a cdylib and
     # exports only its own ABI, so the engine must be a dependency it can name.
-    if ! readelf -d "$ENGINE" 2>/dev/null | grep -q 'SONAME'; then
-        echo "warning: $ENGINE has no SONAME; the module's NEEDED entry would name a path"
-    fi
+    #
+    # Captured rather than piped for the same reason as the symbol checks above: this reads a few dozen
+    # lines today, but the pattern is only safe while the producer's output fits one pipe buffer, and a
+    # future `readelf` flag that prints more would turn it into the same silent false negative.
+    dynamic_section=$(readelf -d "$ENGINE" 2>/dev/null || true)
+    case "$dynamic_section" in
+        *SONAME*) ;;
+        *) echo "warning: $ENGINE has no SONAME; the module's NEEDED entry would name a path" ;;
+    esac
 else
     # A static archive must define the TSRM cache itself, which is exactly what
     # makes ZEND_ENABLE_STATIC_TSRMLS_CACHE correct for this linkage. It is a
     # thread-local variable, so nm reports it with a lower-case letter and no
     # address of its own; matching on case here would miss the B that proves it.
-    if ! nm --defined-only "$ENGINE" 2>/dev/null | grep -qiE ' [BbDd] _tsrm_ls_cache$'; then
+    if [ -z "$(full_symbols | grep -E ' [BbDd] _tsrm_ls_cache$' || true)" ]; then
         echo "warning: $ENGINE does not define _tsrm_ls_cache; the static-cache define would be wrong"
     fi
 fi
