@@ -169,11 +169,25 @@ fn run_child() -> Option<()> {
 /// The parent's view of one child run.
 struct Child {
     status: Option<i32>,
+    /// The signal that ended the child, when it did. `status` is `None` in that case, and
+    /// "exited with a non-zero code" and "was killed by SIGSEGV" are different facts — the first
+    /// says the child chose to fail, the second says something crashed. Reporting only the exit
+    /// code made a macOS crash read as an assertion about the wrong thing for two runs.
+    signal: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
 impl Child {
+    /// A one-line account of how the child ended, for an assertion message.
+    fn ending(&self) -> String {
+        match (self.status, self.signal) {
+            (Some(code), _) => format!("exited with code {code}"),
+            (None, Some(signal)) => format!("was killed by signal {signal}"),
+            (None, None) => "ended with an unknown status".to_string(),
+        }
+    }
+
     /// Whether the child reported that it could not run, rather than running.
     ///
     /// Matched against both streams because libtest's capture moves a child's prints around; the
@@ -223,12 +237,34 @@ fn run(scenario: &str, env: &[(&str, &str)]) -> Child {
     for (key, value) in env {
         command.env(key, value);
     }
+    // See `restart.rs`'s `malloc_check_env`: the scenario that restarts the engine reads memory a
+    // previous shutdown freed, and without this the fault lands about one run in three — which reads
+    // as flakiness rather than as the bug it is. `MallocScribble` overwrites freed blocks so the
+    // stale read is either deterministic or an abort that names the structure.
+    if cfg!(target_os = "macos") {
+        command.env("MallocScribble", "1");
+        command.env("MallocErrorAbort", "1");
+    }
     let output = command.output().expect("the child runs");
     Child {
         status: output.status.code(),
+        signal: signal_of(&output.status),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// The signal that ended a child, on Unix. `ExitStatus::code()` is `None` for a signalled process,
+/// so without this a crash and a deliberate `exit(4)` are indistinguishable in an assertion message.
+#[cfg(unix)]
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
 }
 
 /// The entry point every child process is spawned into.
@@ -254,7 +290,14 @@ fn a_warning_reaches_the_request_log_without_any_host_ini() {
         volucer_php_ffi::require_engine_or_skip("the child had no engine");
         return;
     }
-    assert_eq!(child.status, Some(0), "child failed:\n{}", child.stderr);
+    assert_eq!(
+        child.status,
+        Some(0),
+        "child {}:\n{}\n{}",
+        child.ending(),
+        child.stdout,
+        child.stderr
+    );
     let log_line = child
         .marker("LOG:")
         .unwrap_or_else(|| panic!("no LOG line in:\n{}", child.stdout));
@@ -289,7 +332,8 @@ fn a_declared_extension_that_did_not_load_refuses_the_start() {
     assert_eq!(
         child.status,
         Some(0),
-        "the child must report the refusal rather than exiting abnormally:\n{}\n{}",
+        "the child must report the refusal rather than ending abnormally (it {}):\n{}\n{}",
+        child.ending(),
         child.stdout,
         child.stderr
     );
@@ -327,7 +371,14 @@ fn the_lifecycle_report_says_what_started_and_what_stopped() {
         volucer_php_ffi::require_engine_or_skip("the child had no engine");
         return;
     }
-    assert_eq!(child.status, Some(0), "child failed:\n{}", child.stderr);
+    assert_eq!(
+        child.status,
+        Some(0),
+        "child {}:\n{}\n{}",
+        child.ending(),
+        child.stdout,
+        child.stderr
+    );
 
     let before = child
         .marker("BEFORE:")
@@ -389,7 +440,8 @@ fn a_declared_extension_that_loaded_is_not_refused() {
     assert_eq!(
         child.status,
         Some(0),
-        "a working extension must not be refused:\n{}\n{}",
+        "a working extension must not be refused (the child {}):\n{}\n{}",
+        child.ending(),
         child.stdout,
         child.stderr
     );

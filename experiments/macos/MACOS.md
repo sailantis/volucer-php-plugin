@@ -199,6 +199,95 @@ finish quickly and it *passed under the sabotage*: the signal arrived when no ne
 be inside the interpreter. Making them sleep past the owner's deadline is what makes the delivery
 deterministic.
 
+### Results, all three platforms, real engine, `VOLUCER_REQUIRE_PHP=1` so a skip would fail
+
+| platform | tests | `direct_load` |
+| --- | --- | --- |
+| macOS 12.7.6 (Intel), shared ZTS 8.5.13 | 128 passed, 0 failed | PASS |
+| Linux (Ubuntu 24.04, glibc 2.39), shared ZTS 8.5.13 | 128 passed, 0 failed | PASS |
+| Windows 11, `C:\php-8.5.13-zts` | 128 passed, 0 failed | PASS |
+
+Linux was re-run because the shim is shared with it; Windows because the shim is shared with it
+too — and that re-run was not a formality: the new deadline code had reached for
+`clock_gettime`/`CLOCK_MONOTONIC` unconditionally, and MSVC has neither. It is `GetTickCount64`
+there now. Compiling on each platform is not the same as compiling on one.
+
+## A second Windows defect, found while re-checking an old note
+
+The plan carried a blocked item: "why does a second per-request `execute()` crash with 0xC0000005
+on Windows". It does not, any more — `direct_load` on Windows serves a GET, then a POST, then PASS,
+in one process, and the engine suite is 17/17 there. But re-running it found a different failure in
+the same example:
+
+```
+direct_load: FAIL: LoadLibrary(...\libvolucer_php.so): LoadLibraryExW failed
+```
+
+`module_path()` looked for all three artifact names in a fixed order and `libvolucer_php.so` came
+first. Where `target/` is shared between a Linux (WSL) build and a Windows build both files exist,
+so Windows tried to load an ELF file and reported a Windows loader error naming it. The fix is to
+try the running platform's own artifact first and to name every path tried, so a wrong pick is
+visible rather than mysterious.
+
+## A lifetime bug the deadline table introduced, and how it surfaced
+
+Adding a monitor that stores into other threads' executor globals introduced a hazard the first
+version did not handle: **`tsrm_shutdown()` frees every thread's globals, and `is_thread_shutdown`
+is a one-way flag — no second `tsrm_startup()` ever runs in the same process.** So everything a slot
+pointed at is invalid from `Engine::stop()` onward, and `g_engine_thread` was left set as well, so a
+second `start()` skipped its own thread registration.
+
+Two consequences, both real:
+
+- the engine thread keeps its slot across a stop and the slot's `eg` refers to freed memory;
+- `vphp_deadline_release_all()` did not exist, so a restart left the table populated.
+
+The fix releases every slot at stop and clears `g_engine_thread`/`g_attached`, and
+`vphp_thread_attach()` re-registers when the thread is marked attached but has no slot (which is how
+the engine thread arrives, since `engine_start_locked()` sets `g_attached` itself).
+
+`an_engine_can_be_started_stopped_and_started_again` was extended to arm a deadline on each round,
+because without one the stale pointer is never dereferenced and the bug is invisible — which is
+exactly why a two-round restart test passed before. Sabotage (`sabotage-restart.sh`, restoring the
+missing release) makes it fail on round 2 and pass with the fix.
+
+**A second, still-open observation.** With the fix in place the restart scenario still segfaults
+intermittently (SIGSEGV, roughly three runs in five) after round 1 and before round 2, and it never
+reproduces when the child is run by hand or under `lldb` — it is timing dependent, so the assertion
+in the parent was the only thing that showed it existed. `diagnostics.rs` now reports the signal
+rather than only the exit code, because "the child chose to fail" and "the child was killed by
+SIGSEGV" send a reader to completely different places and previously looked identical.
+
+
+**A second, still-open defect — pre-existing, and the reason macOS is not yet a green platform.**
+
+With the restart fixes in place, the restart case still fails on macOS. It is **pre-existing**: the
+shim from the previous commit reproduces it identically, and so does the *unmodified* two-round
+restart test (one un-timed request per round), which means it has nothing to do with deadlines.
+It is a use-after-free that a single `start/serve/stop` does not trigger and a second `start()`
+does:
+
+- one round: clean;
+- two rounds: **SIGSEGV**, roughly one run in three — which is why eight consecutive full-suite
+  runs passed and this read as flakiness;
+- two rounds with `MallocScribble=1 MallocErrorAbort=1`: deterministic, every run:
+  `Possible integer overflow in memory allocation (1431655765 * 32 + 32)`. `1431655765` is
+  `0x55555555`, the byte the allocator writes into freed memory, and `32` is `sizeof(Bucket)`, so
+  a hash's `nTableSize` field is being read from a freed block.
+
+Excluded by measurement, each by changing one thing and rebuilding: the deadline monitor (the
+pre-change shim fails identically), `install_exit_observer()` (making it a no-op changes nothing),
+`SG(server_context)`, and re-running `zend_signal_startup()` on the second start. What remains is
+TSRM storage that `tsrm_shutdown()` frees while something still reaches it — `tsrm_shutdown()`'s
+own `is_thread_shutdown` flag is a one-way latch and is never reset, so a second
+`php_tsrm_startup()` is already suspect.
+
+**The test now fails deterministically instead of one run in three**, because
+`restart.rs`'s child harness sets `MallocScribble`/`MallocErrorAbort` on macOS. A defect that shows
+up one run in three is the worst state for a test to be in: it reads as flakiness and a retry
+"fixes" it. This is deliberately a red test with a known cause rather than a green one with a
+hidden bug.
+
 ## Consequences for the workflow
 
 The `php-engine.yml` Linux job installs Debian `-dev` packages and expects `libphp.so`. A macOS

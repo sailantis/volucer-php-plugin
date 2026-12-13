@@ -64,7 +64,7 @@ fn run_child() -> Option<()> {
                 // The ini is re-read on each start, so the extension directory is re-applied: a stale
                 // ini surviving a stop would be a defect of its own.
                 module.start("", None).expect("the engine starts");
-                let body = serve(&module, &dir, round);
+                let body = serve_timed(&module, &dir, round);
                 module.stop().expect("the engine stops");
                 println!("ROUND {round}: {body}");
             }
@@ -131,13 +131,67 @@ fn write_script(dir: &std::path::Path, name: &str, source: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Serve one request **with a deadline**, which is what makes a restart's stale state visible.
+///
+/// The bug this guards: the shim's deadline table held a pointer into the *previous* engine's
+/// executor globals, and only on macOS was it actually read — the monitor thread there, and not on
+/// Linux — so a restart that left a slot armed wrote into freed memory and crashed in whichever
+/// test happened to be running. Without a deadline armed, the stale pointer is never dereferenced
+/// and the whole thing is invisible; that is exactly why an ordinary two-round restart passed.
+fn serve_timed(module: &volucer_module::LoadedModule, dir: &std::path::Path, round: u32) -> String {
+    // SAFETY: registering this thread before its first request, as the ABI requires.
+    let rc = unsafe { (module.functions().thread_attach)() };
+    assert_eq!(
+        rc,
+        volucer_module::abi::OK,
+        "vm_thread_attach refused round {round}"
+    );
+
+    // A bounded script with a generous deadline: the point is that a deadline is *armed* and then
+    // outlives the engine, not that it fires.
+    let script = write_script(
+        dir,
+        &format!("round{round}.php"),
+        &format!("<?php echo 'round {round}';"),
+    );
+    let body = execute_with_timeout(module, &script, 60);
+    assert_eq!(
+        body.trim(),
+        format!("round {round}"),
+        "round {round} served the wrong body"
+    );
+
+    // Run a second request on the same thread with **no** deadline, so the arming and disarming
+    // paths are both used within one engine's lifetime.
+    let plain = write_script(
+        dir,
+        &format!("round{round}-plain.php"),
+        &format!("<?php echo 'plain {round}';"),
+    );
+    assert_eq!(execute(module, &plain).trim(), format!("plain {round}"));
+
+    // SAFETY: this thread attached above.
+    unsafe { (module.functions().thread_detach)() };
+    body
+}
+
 fn execute(module: &volucer_module::LoadedModule, script: &str) -> String {
+    execute_with_timeout(module, script, 0)
+}
+
+/// `timeout_seconds` of 0 means "no deadline", matching the ABI's `timeout` field.
+fn execute_with_timeout(
+    module: &volucer_module::LoadedModule,
+    script: &str,
+    timeout_seconds: u64,
+) -> String {
     let view = volucer_module::abi::RequestView::builder()
         .method("GET")
         .uri(script)
         .script(script)
         .server("REQUEST_METHOD", "GET")
         .server("SCRIPT_FILENAME", script)
+        .timeout_seconds(timeout_seconds)
         .build()
         .expect("the request has no NUL");
 
@@ -176,7 +230,69 @@ fn run(scenario: &str, module: &std::path::Path, env: &[(&str, String)]) -> std:
     for (key, value) in env {
         command.env(key, value);
     }
-    command.output().expect("the child runs")
+    if let Some(value) = malloc_check_env() {
+        command.env("MallocScribble", value);
+        command.env("MallocErrorAbort", value);
+    }
+    let output = command.output().expect("the child runs");
+    // Make the abort legible in the assertion. Darwin's allocator prints its reason to stderr and
+    // aborts, so "signal 6" on its own says nothing about *why*.
+    if !output.status.success() && cfg!(target_os = "macos") {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains("MallocScribble") {
+            eprintln!(
+                "note: the child {} while the allocator check was on; the abort's own message is \
+                 in stderr and names the corrupted allocation",
+                status_phrase(&output.status)
+            );
+        }
+    }
+    output
+}
+
+/// How the child ended, in one phrase.
+fn status_phrase(status: &std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        format!("exited with code {code}")
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = status.signal() {
+                return format!("was killed by signal {signal}");
+            }
+        }
+        "ended with an unknown status".to_string()
+    }
+}
+
+/// Turn the platform's allocator checking on for a child process, or `None` where there is none.
+///
+/// # Why this exists: a latent use-after-free that the ordinary run hides
+///
+/// On macOS the restart case below is a **use-after-free that usually survives**. A single round is
+/// clean; the second `start()` reads memory the first engine's shutdown freed. Ordinary runs mostly
+/// get away with it — the suite passed eight consecutive full runs — because a freed block that has
+/// not been reused still holds its old contents. That is the worst possible state for a test to be
+/// in: it fails roughly one run in three, so it reads as flakiness, and a retry "fixes" it.
+///
+/// `MallocScribble` makes the allocator overwrite freed memory with `0x55555555` and
+/// `MallocErrorAbort` aborts on the first bad request, which turns "gets away with it" into a
+/// deterministic failure naming the structure. Measured: with these two set, both the restart
+/// scenario **and** the unmodified one abort every time with
+/// `Possible integer overflow in memory allocation (1431655765 * 32 + 32)` — `0x55555555` is the
+/// scribble pattern and 32 is `sizeof(Bucket)`, so a hash's `nTableSize` is being read from freed
+/// memory. Without them the same child completes.
+///
+/// The cause is not yet identified, and it predates this repository's macOS work: the shim from the
+/// previous commit reproduces it identically. Candidates already excluded by measurement are the
+/// deadline monitor, the exit observer, and `SG(server_context)`. Until it is found, this flag makes
+/// the defect visible on every run rather than one in three, on macOS only — where the check exists.
+fn malloc_check_env() -> Option<&'static str> {
+    // `cfg!(target_os = "macos")` rather than the allocator's name: the two variables are Darwin's,
+    // and on Linux the equivalent is MALLOC_PERTURB_, which this deliberately does not claim to set
+    // without having measured it.
+    cfg!(target_os = "macos").then_some("1")
 }
 
 /// Start, serve, stop, and do it again — in one process.

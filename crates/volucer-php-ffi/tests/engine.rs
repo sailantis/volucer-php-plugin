@@ -461,17 +461,19 @@ while (true) { }
     );
 
     // The neighbours are what the defect needs: requests with no deadline, finishing while this
-    // one is still running.
+    // one is still running. **One directory per neighbour, created before the threads start**, because
+    // `scratch()` removes and recreates its directory and two concurrent calls delete each other's
+    // scripts — measured on both Windows and Linux as `write script: NotFound` inside a neighbour,
+    // which the harness reports as this test's failure rather than as the setup race it is.
     let started = std::time::Instant::now();
+    let neighbour_dirs: Vec<PathBuf> = (0..3)
+        .map(|index| scratch(&format!("deadline-under-load-neighbour-{index}")))
+        .collect();
     std::thread::scope(|scope| {
-        for neighbour in 0..3 {
+        for (neighbour, dir) in neighbour_dirs.into_iter().enumerate() {
             let source = format!(r#"<?php echo "neighbour {neighbour}";"#);
             scope.spawn(move || {
-                let path = write(
-                    &scratch("deadline-under-load-neighbour"),
-                    "index.php",
-                    &source,
-                );
+                let path = write(&dir, "index.php", &source);
                 for _ in 0..20 {
                     let thread = engine().attach().expect("neighbour attaches");
                     let response = thread.execute(&path, &get(&path)).expect("neighbour runs");
@@ -540,13 +542,22 @@ while (true) { }
             thread.execute(&slow, &request).expect("owner runs")
         });
 
-        let neighbours: Vec<Response> = (0..4)
-            .map(|index| {
+        // **One directory per neighbour, created before the threads start.** `scratch()` removes and
+        // recreates its directory, so four neighbours calling it concurrently delete each other's
+        // scripts — measured on Linux as `write script: NotFound` inside a neighbour, which the
+        // assertion then reported as this test's failure rather than as the setup race it was.
+        let neighbour_dirs: Vec<PathBuf> = (0..4)
+            .map(|index| scratch(&format!("timeout-neighbour-{index}")))
+            .collect();
+        let neighbours: Vec<Response> = neighbour_dirs
+            .into_iter()
+            .enumerate()
+            .map(|(index, dir)| {
                 scope.spawn(move || {
                     // 2 s inside the interpreter, so the owner's 1 s deadline is guaranteed to be
                     // raised while this thread is executing PHP.
                     let source = format!(r#"<?php usleep(2000000); echo "neighbour {index}";"#);
-                    let path = write(&scratch("timeout-neighbour"), "index.php", &source);
+                    let path = write(&dir, "index.php", &source);
                     let thread = engine().attach().expect("neighbour attaches");
                     thread.execute(&path, &get(&path)).expect("neighbour runs")
                 })

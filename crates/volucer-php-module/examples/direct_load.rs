@@ -567,25 +567,46 @@ fn module_path() -> Result<PathBuf, String> {
     }
 
     // The example's binary lives in `target/<profile>/examples`, and the module is one directory up.
-    // Trying all three names beats a `cfg` on the artifact prefix, which differs per platform.
+    //
+    // **The current platform's name is tried first, and that order is load-bearing.** All three
+    // candidates are looked for because the artifact prefix differs per platform, but on a machine
+    // where `target/` is shared between platforms they can coexist: measured with Linux (WSL) and
+    // Windows building into this same `target/release`, where `libvolucer_php.so` from the Linux
+    // build was tried before `volucer_php.dll` and the example failed with a bare
+    // `LoadLibraryExW failed` -- a Windows load error naming a *Linux* file. Preferring the running
+    // platform's own artifact makes the cross-platform case correct, and the error message below
+    // names every path it tried so a wrong pick is visible rather than mysterious.
     let mut dir = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     dir.pop();
     if dir.file_name().is_some_and(|name| name == "examples") {
         dir.pop();
     }
-    for name in [
+    let native = if cfg!(windows) {
+        "volucer_php.dll"
+    } else if cfg!(target_os = "macos") {
+        "libvolucer_php.dylib"
+    } else {
+        "libvolucer_php.so"
+    };
+    let others: Vec<&str> = [
         "libvolucer_php.so",
         "volucer_php.dll",
         "libvolucer_php.dylib",
-    ] {
+    ]
+    .into_iter()
+    .filter(|name| *name != native)
+    .collect();
+    let mut tried = Vec::new();
+    for name in std::iter::once(native).chain(others) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Ok(candidate);
         }
+        tried.push(candidate.display().to_string());
     }
     Err(format!(
-        "no module found beside {}; set VOLUCER_PHP_MODULE to the built shared object",
-        dir.display()
+        "no module found; tried {}. Set VOLUCER_PHP_MODULE to the built shared object.",
+        tried.join(", ")
     ))
 }
 

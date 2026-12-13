@@ -291,18 +291,15 @@ ZEND_TLS int g_deadline_slot = -1;   /* this thread's slot, or -1 */
 static int g_monitor_running;
 static int g_monitor_started;
 
-/* Monotonic milliseconds. `CLOCK_MONOTONIC` is in the id space `clock_gettime`
- * accepts on Darwin as well as on Linux. */
-static zend_long vphp_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (zend_long)ts.tv_sec * 1000 + (zend_long)(ts.tv_nsec / 1000000);
-}
-
 #if defined(_WIN32)
 static CONDITION_VARIABLE g_deadline_cv = CONDITION_VARIABLE_INIT;
+
+/* Windows has no `clock_gettime`, and MSVC does not define `CLOCK_MONOTONIC` at all. `GetTickCount64`
+ * is monotonic milliseconds since boot, which is exactly what a deadline needs. Found by compiling on
+ * Windows: this file had reached for `clock_gettime` unconditionally. */
+static zend_long vphp_now_ms(void) {
+    return (zend_long)GetTickCount64();
+}
 
 /* Sleep until `wake_at` or until any deadline is published. Caller holds nothing. */
 static void vphp_deadline_wait(zend_long wake_at) {
@@ -315,6 +312,17 @@ static void vphp_deadline_wait(zend_long wake_at) {
 #else
 #include <errno.h>
 static pthread_cond_t g_deadline_cv = PTHREAD_COND_INITIALIZER;
+
+/* Monotonic milliseconds. `CLOCK_MONOTONIC` is in the id space `clock_gettime`
+ * accepts on Darwin as well as on Linux. */
+static zend_long vphp_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (zend_long)ts.tv_sec * 1000 + (zend_long)(ts.tv_nsec / 1000000);
+}
+
 
 /* Sleep until `wake_at` or until any deadline is published. A spurious wakeup costs
  * one extra pass over the table, which is why the loop condition is the clock rather
@@ -434,7 +442,17 @@ static void vphp_start_monitor(void) {
 #endif
 
 /* Take this thread's slot. Called from vphp_thread_attach(), after ts_resource() so
- * that the globals pointer is this thread's own copy. Returns 0 on success. */
+ * that the globals pointer is this thread's own copy. Returns 0 on success.
+ *
+ * **The slot's lifetime is one engine, not one thread.** `tsrm_shutdown()` frees every
+ * thread's globals and is never followed by another `tsrm_startup()`
+ * (`is_thread_shutdown` is a one-way flag), so after `Engine::stop()` the pointer this
+ * stores — and `tsrm_get_ls_cache()` itself — refer to freed memory. The engine thread
+ * is attached exactly once per process, before any request, so its slot is released in
+ * `vphp_engine_stop()`; `vphp_deadline_unregister()` is harmless when it is already gone.
+ * This was a real bug: a restart left the old thread's slot armed, and the monitor wrote
+ * into a freed `zend_executor_globals`. It showed up as an intermittent macOS crash in a
+ * sibling test, which is what a stale pointer looks like from the outside. */
 static int vphp_deadline_register(void) {
     /* `ZEND_MODULE_GLOBALS_BULK(executor)` is how PHP's own Windows timer callback
      * obtains another thread's executor globals (main/zend_execute_API.c, tq_timer_cb).
@@ -466,9 +484,9 @@ static int vphp_deadline_register(void) {
     return slot < 0 ? -1 : 0;
 }
 
-/* Give the slot back. Called from vphp_thread_detach(), and it must disarm first:
- * a stale pointer to a detached thread's globals would be written after TSRM freed
- * them. */
+/* Give the slot back. Called from vphp_thread_detach(), and from vphp_engine_stop() for
+ * the engine thread; it must disarm first, because a stale pointer to freed globals
+ * would be written by the monitor. Idempotent, which the stop path relies on. */
 static void vphp_deadline_unregister(void) {
     if (g_deadline_slot < 0) {
         return;
@@ -476,6 +494,19 @@ static void vphp_deadline_unregister(void) {
     vphp_lock_engine();
     g_deadline_slots[g_deadline_slot].eg = NULL;
     g_deadline_slots[g_deadline_slot].deadline_ms = 0;
+    vphp_unlock_engine();
+    g_deadline_slot = -1;
+}
+
+/* Drop every slot. Called from vphp_engine_stop(): after `php_module_shutdown()` has
+ * released the TSRM table, no slot in the process points at anything that still exists,
+ * including any lane whose `Thread` token is still alive in the host. */
+static void vphp_deadline_release_all(void) {
+    vphp_lock_engine();
+    for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
+        g_deadline_slots[i].eg = NULL;
+        g_deadline_slots[i].deadline_ms = 0;
+    }
     vphp_unlock_engine();
     g_deadline_slot = -1;
 }
@@ -1405,6 +1436,19 @@ VPHP_API void vphp_engine_stop(void) {
     zend_try { sapi_shutdown(); } zend_catch { } zend_end_try();
 
     g_engine_running = 0;
+    /* **Both of these are what make a restart safe, and neither was here.**
+     *
+     * `g_engine_thread` said "this thread is still registered with TSRM", which is only true
+     * while an engine exists. Left set, a second `Engine::start()` skipped its own
+     * registration and inherited a dead flag -- and, worse, kept its deadline slot pointing at
+     * the freed executor globals of the engine just stopped. `tsrm_shutdown()` frees every
+     * thread's globals and `is_thread_shutdown` is a one-way flag, so nothing that survived the
+     * stop is valid. Measured as an intermittent macOS crash inside an otherwise unrelated test:
+     * a stale pointer is only visible when something happens to be armed. */
+    g_engine_thread = 0;
+    g_attached = 0;
+    vphp_deadline_release_all();
+
     report("stopped php %s, %u module%s shut down%s",
            PHP_VERSION,
            (unsigned)g_module_count,
@@ -1420,20 +1464,29 @@ VPHP_API int vphp_thread_attach(void) {
         return VPHP_NO_ENGINE;
     }
     if (g_attached) {
+        /* Already attached in this engine's lifetime. The engine thread reaches here because
+         * `engine_start_locked()` sets `g_attached` itself, and it may still hold a slot from this
+         * engine -- vphp_deadline_release_all() clears that at stop, so a second call re-registers
+         * on the new engine and an ordinary repeat does nothing. */
+        if (g_deadline_slot < 0) {
+            if (vphp_deadline_register() != 0) {
+                set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
+                return VPHP_STARTUP_FAILED;
+            }
+        }
         return VPHP_OK;
     }
     /* The engine thread was registered by php_tsrm_startup(); calling
      * ts_resource() again is harmless but redundant. */
     if (g_engine_thread) {
-        g_attached = 1;
-        /* The engine thread serves no request, but it needs a slot anyway so that a
-         * deadline armed on it is never mistaken for another thread's, and so the
-         * monitor's table has an entry to clear at shutdown. */
+        /* The engine thread serves no request, but it needs a slot anyway so that a deadline
+         * armed on it is never mistaken for another thread's, and so the monitor's table has an
+         * entry to clear at shutdown. */
         if (vphp_deadline_register() != 0) {
             set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
-            g_attached = 0;
             return VPHP_STARTUP_FAILED;
         }
+        g_attached = 1;
         return VPHP_OK;
     }
 #ifdef ZTS
