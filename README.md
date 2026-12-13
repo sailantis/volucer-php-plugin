@@ -291,10 +291,18 @@ cargo xtask php-sdk 8.5
 export PHP_SDK_PATH="$PWD/php-sdk/8.5.12-linux-x86_64-gnu"
 ```
 
-The release assets are on `github.com/ephpm/php-sdk`. On Windows, download
-`php-8.5.13-Win32-vs17-x64.zip` **and** `php-devel-pack-8.5.13-Win32-vs17-x64.zip` from
-windows.php.net and merge them into one directory (the debug pack is optional, for symbolised
-crashes). Check `include/main/php_version.h` against the manifest's `runtime` before building.
+The release assets are on `github.com/ephpm/php-sdk`. On Windows, the two upstream zips are a runtime
+and a devel pack, and neither is an SDK on its own — one has the engine without headers, the other
+headers without an engine. Merge them with the script, which verifies both against the publisher's
+`releases.json` and refuses a mismatched version or an NTS pack:
+
+```powershell
+./scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13
+```
+
+Doing that merge by hand is where the expensive mistake lives: a devel pack from one release dropped
+into another release's folder compiles, links, and behaves incorrectly. Check
+`include/main/php_version.h` against the manifest's `runtime` before building.
 
 ### Distributions ship NTS, and no embed library
 
@@ -616,13 +624,30 @@ once from a source tree under `PHP_SRC_ROOT`, or passed in already built). The j
 rpath for it, so without that the suites die with `error while loading shared libraries: libphp.so`
 — exit 127, which reads like a missing test rather than a missing search path.
 
+A second job covers **Windows**, on `windows-latest`. It is the platform the startup-corruption bug
+came from, so leaving it out is what let that defect survive a green suite — and unlike the Linux job
+it needs no machine of ours, because windows.php.net publishes a thread-safe runtime zip and a devel
+pack for every release. `scripts/build-php-sdk.ps1` merges the pair into the `WindowsDevel` layout,
+verifying both downloads against the publisher's `releases.json` and refusing to merge a mismatched
+version or an NTS devel pack. Because the runner is GitHub-hosted, this job *does* run on
+`pull_request`; the Linux job is job-level gated so it never does.
+
+Two Windows details the job has to get right, both measured:
+
+- **The engine directory must be on `PATH`.** The host links `php8ts.dll` as a shared object, and
+  Windows resolves a DLL's dependencies against the process search order;
+  `LOAD_WITH_ALTERED_SEARCH_PATH` adds only the *module's* directory. Without it every load fails
+  with a bare `LoadLibraryExW failed` that names no missing file.
+- **`direct_load` must report `linked=1`.** The suites skip on a stub module and
+  `VOLUCER_REQUIRE_PHP` catches that, but asserting the loaded engine's identity is what makes "the
+  build was linked" a checked fact rather than an assumption.
+
 Two limits are worth stating rather than discovering:
 
-- **Linux only.** The startup bug this replaced was found on Windows, and no scheduled job exercises
-  Windows with an engine. `cargo test` on Windows still skips the engine-gated cases, so a
-  Windows-only regression stays invisible until someone runs it by hand.
-- **One PHP version.** The matrix builds `8.5.13`. Side-by-side versions are the point of the packaging
-  phase, which is what will widen it.
+- **One PHP version per platform.** Both matrices build `8.5.13`. Side-by-side versions are the point
+  of the packaging phase, which is what will widen it.
+- **Linux and Windows only.** macOS has no scheduled engine run; the ordinary `CI` job still tests the
+  crate there, but with no engine linked.
 
 The module's own suite in `crates/volucer-php-module/tests/abi.rs` is 14 cases that go through a real
 `dlopen`, because the contract under test *is* the C ABI:

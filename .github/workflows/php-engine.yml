@@ -11,14 +11,19 @@ name: PHP engine
 # `VOLUCER_REQUIRE_PHP=1` so a skip fails instead of passing. That is the difference between "all 15
 # passed" and "all 15 returned early", which the ordinary output cannot express.
 #
-# **Why it does not run on `pull_request`.** This repository is public, and GitHub's guidance is not
-# to attach self-hosted runners to public repositories: a pull request from a fork can run arbitrary
-# code on the runner. Restricting the trigger to `push` on `main` and manual dispatch means fork code
-# never reaches the machine, and every merge is still verified. If untrusted PRs ever need this
-# coverage, make the repository private first — that is the trade, and it is deliberate.
+# **Why the Linux job does not run on `pull_request`, and the Windows job does.** This repository is
+# public, and GitHub's guidance is not to attach self-hosted runners to public repositories: a pull
+# request from a fork can run arbitrary code on the runner. So the job that needs our own machine is
+# restricted to `push` on `main` and manual dispatch, and fork code never reaches it. The Windows job
+# runs on a GitHub-hosted runner, which carries no such risk, so it can and should run on
+# `pull_request` — a Windows-only regression should be caught before a merge, not after.
+#
+# If untrusted PRs ever need the Linux job too, make the repository private first. That is the trade,
+# and it is deliberate.
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -33,6 +38,9 @@ env:
 jobs:
   engine:
     name: Real engine (${{ matrix.php }})
+    # Belt and braces with the comment above: this job is the one with a self-hosted runner, so it
+    # never runs for a pull request regardless of what the `on:` block later grows.
+    if: github.event_name != 'pull_request'
     # `php` is a custom label, so this job only lands on a runner that has a PHP SDK and the -dev
     # packages `scripts/build-php-sdk.sh` checks for. It is not part of the default label set.
     runs-on: [self-hosted, linux, x64, php]
@@ -119,3 +127,107 @@ jobs:
           echo "PHP_SDK_PATH=$PHP_SDK_PATH"
           grep -m1 '^#define ZTS 1' "$PHP_SDK_PATH/include/main/php_config.h"
           cargo run -p volucer-php-ffi --release --example extensions 2>&1 | tail -20 || true
+
+  windows:
+    name: Real engine (windows, ${{ matrix.php }})
+    # **Hosted, not self-hosted, and that is a security decision rather than an availability one.**
+    # Windows is the platform the startup-corruption bug came from, so leaving it out is what let a
+    # defect survive a green suite. The Linux job above has to be self-hosted because Ubuntu's PHP
+    # packages are NTS-only, but windows.php.net publishes a thread-safe runtime zip and a devel pack
+    # for every release, so no machine of ours is needed — and a GitHub-hosted runner attached to a
+    # public repository carries none of the fork-PR risk that constrains the other job.
+    #
+    # It also has to run on `pull_request`: the reason the Linux job cannot is the runner, and this
+    # job has no runner to protect. A Windows-only regression should be caught before a merge, which
+    # is exactly what the original bug was not.
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.5.13"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Assemble the embed SDK
+        id: sdk
+        shell: pwsh
+        # The runtime zip and the devel pack are published separately and neither is an SDK: one has
+        # the engine without headers, the other headers without an engine. The merge is scripted
+        # because doing it by hand is where the expensive mistake lives — a devel pack from one
+        # release dropped into another release's folder compiles, links and behaves incorrectly.
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP "php-sdk\${{ matrix.php }}"
+          ./scripts/build-php-sdk.ps1 -Dest $sdk
+
+          # Assert the facts the rest of the job depends on rather than trusting the script's exit
+          # code: this is the same check that would have caught a mismatched pairing.
+          # Joined before matching: `-notmatch` against an array returns the non-matching *lines*, so
+          # an array check would fail even when the expected line is present.
+          $inspect = (cargo run -q -p volucer-php-sdk --release --example inspect -- $sdk) -join "`n"
+          Write-Host $inspect
+          if ($LASTEXITCODE -ne 0) { throw "the SDK inspector refused $sdk" }
+          if ($inspect -notmatch 'thread safety\s+Zts') {
+            throw "the assembled SDK is not thread safe"
+          }
+          if ($inspect -notmatch 'shared engine\s+true') {
+            throw "the assembled SDK has no shared engine"
+          }
+          "PHP_SDK_PATH=$sdk" >> $env:GITHUB_ENV
+          # The host binary links php8ts.dll as a shared object. Windows resolves a DLL's
+          # dependencies against the *process* search order, and `LOAD_WITH_ALTERED_SEARCH_PATH`
+          # only adds the module's own directory — so the engine directory must be on PATH, or every
+          # load fails with a bare `LoadLibraryExW failed` that names no missing file. Measured:
+          # without this, `direct_load` reports exactly that.
+          "$sdk" >> $env:GITHUB_PATH
+
+      - name: Build, with the engine linked
+        # `--lib` explicitly and first: the module's cdylib is what the abi/conformance/worker/stop
+        # suites load, and building only `--example` does not relink it.
+        run: |
+          cargo build -p volucer-php-module --release --lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo build --workspace --release --all-targets
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Test
+        # `VOLUCER_REQUIRE_PHP=1` turns a skip into a failure. Without it a Windows run in which every
+        # engine-gated case declined would report `ok` — which is precisely how a Windows-only defect
+        # stayed invisible.
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        run: |
+          cargo test --workspace --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: The direct-load proof
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        # `linked=1` is asserted rather than just printed. The suites above skip on a stub module and
+        # `VOLUCER_REQUIRE_PHP` catches that — but this step is the one artifact that names the engine
+        # it actually loaded, so it is where "the build was linked" stops being an assumption.
+        run: |
+          $out = (cargo run -p volucer-php-module --release --example direct_load) -join "`n"
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "direct_load failed" }
+          if ($out -notmatch 'linked=1') {
+            throw "direct_load did not report a linked engine; the artifact under test is a stub"
+          }
+          # .NET regex has no \Q...\E, so the version's dots are escaped explicitly. The identity line
+          # reads `identity: php 8.5.13 (linked=1, zts=1, module_api=...)`.
+          $version = [regex]::Escape('${{ matrix.php }}')
+          if ($out -notmatch "php $version\b") {
+            throw "direct_load loaded a different PHP version than the matrix expects"
+          }
+          if ($out -notmatch 'direct load: PASS') { throw "direct_load did not PASS" }
+
+      - name: Report what the engine was
+        # A pass against the wrong engine should not look like a pass against the expected one.
+        run: |
+          Write-Host "PHP_SDK_PATH=$env:PHP_SDK_PATH"
+          Select-String -Path "$env:PHP_SDK_PATH\include\main\config.w32.h" -Pattern 'CONFIGURE_COMMAND' |
+            Select-Object -First 1 | ForEach-Object { $_.Line }
+          Write-Host "engine: $env:PHP_SDK_PATH\php8ts.dll"
+          cargo run -q -p volucer-php-ffi --release --example extensions

@@ -1,0 +1,9 @@
+# `actionlint` configuration.
+#
+# `php` is not a GitHub-hosted runner label: it is a custom label that marks the one self-hosted
+# machine with a PHP embed SDK and the `-dev` packages `scripts/build-php-sdk.sh` needs. Without this
+# file `actionlint` reports it as unknown, which makes the lint useless as a gate because it fails on
+# a correct workflow.
+self-hosted-runner:
+  labels:
+    - php
