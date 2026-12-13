@@ -120,6 +120,72 @@ and friends), so an SDK built here works only on a host with those ports install
 packaging fact, recorded rather than solved — the alternative is statically linking OpenSSL into
 the engine, which changes what a package ships.
 
+## What `max_execution_time` actually does on macOS — corrected, with a reproducer
+
+The section above says a deadline is "cancelled by any other request" and can be delivered to the
+wrong thread. The first half is now measured properly and the second is **not** what the minimal
+case shows; the correction matters if any of this is ever reported upstream.
+
+`experiments/macos/repro-zts-timeout.c` is ~200 lines of plain C against the public embed API, with
+no shim involved. Thread A asks for a one-second budget and runs `while (1) {}`; thread B serves
+ordinary requests, each of which arms its own *five-second* budget — which is what any host that
+supports per-request timeouts naturally does, one `zend_set_timeout()` per request.
+
+Identical source, identical PHP 8.5.13, ZTS, both built with `--enable-embed=shared`:
+
+| platform | result |
+| --- | --- |
+| Linux (glibc 2.39) | `A: timed out after 1000 ms (asked for 1 s)` — 3/3 runs |
+| macOS 12.7.6 (Intel) | never fires; the outer 10 s patience alarm kills the process — 3/3 runs |
+
+The mechanism, from PHP's own source rather than from inference:
+
+- `Zend/Zend.m4` forces the feature off outside Linux and FreeBSD:
+  `AS_CASE([$host_alias], [*linux*|*freebsd*],, [ZEND_MAX_EXECUTION_TIMERS=no])`. So Darwin
+  compiles `zend_execute_API.c`'s `#elif defined(HAVE_SETITIMER)` branch.
+- That branch is `setitimer(ITIMER_PROF, …)`: **one timer per process**, not one per thread.
+- `php_execute_script()` arms it from the *shared* `INI_INT("max_execution_time")`, so B's request
+  overwrites A's countdown, and `php_request_shutdown()` disarms it outright. Last writer wins.
+
+So the honest statement is: **on macOS and Windows a per-request deadline is not per-request — it is
+overwritten or cleared by whichever request runs next.** The consequence is a request that runs
+until something *else* kills it, which in a server means the outer HTTP deadline, and in this
+project meant a test that spun for seventeen minutes.
+
+Two things this correction retracts, both of which I had asserted too strongly:
+
+- **"Delivered to the wrong thread" is not what the minimal reproducer shows.** It is a real hazard
+  in principle — `SIGPROF` goes to an arbitrary thread and `zend_timeout_handler()` bails out of
+  whatever that thread is executing — and it is why ephpm neuters the timer entirely. But the clean
+  two-thread case here does not exhibit it, so it should not be claimed as measured.
+- **My first version of the reproducer was broken**, and I reported its output before noticing. It
+  used `zend_eval_string` (so `php_execute_script()`'s re-arm never ran) and detected the timeout
+  with an outer `zend_catch`, which never fires because `php_execute_script_ex()` wraps its own body
+  in `zend_try`/`zend_catch`. It printed "finished without timing out" on *both* platforms, which
+  should have been the tell. Detection is `PG(last_error_message)` now, which is what php-fpm and
+  any real host reads, and is per-thread.
+
+### What ephpm does, and why it corroborates this
+
+`ephpm` ships macOS and Windows builds and reached the same conclusion independently. Its
+`crates/ephpm-php/build.rs` parses `php_config.h` for `#define ZEND_MAX_EXECUTION_TIMERS 1` and sets
+`cfg(php_max_exec_timers)`; `crates/ephpm/tests/exec_timer.rs` is `#![cfg(php_max_exec_timers)]`, so
+**the entire native-timeout test suite is empty on macOS and Windows**. Its wrapper
+(`ephpm_wrapper.c`) neuters `zend_set_timeout`/`zend_unset_timeout` with GNU ld `--wrap` on Linux and
+notes that "macOS's ld64 and MSVC's link.exe don't support `--wrap`, so `max_execution_time` is
+simply not armed there", leaving the HTTP-layer timeout as the only ceiling.
+
+Two useful consequences for this project:
+
+1. **This is a known limitation, not an undiscovered bug.** Anyone reporting it to php-src should
+   expect "working as intended": the m4 restriction is deliberate, because
+   `timer_create(CLOCK_BOOTTIME, SIGEV_THREAD_ID, SIGRTMIN)` has no portable Darwin equivalent.
+2. **The monitor in this shim is exactly the thing ephpm says it does not have.** Its wrapper
+   comment ends with "Future: we could add a thread-safe signal forwarding layer that delivers
+   signals only to the target PHP thread." That is what `vphp_deadline_*` does, and on macOS it is
+   the only path by which `Request::timeout` can be honoured at all — which is why this plugin can
+   offer a per-request budget on Darwin and Windows where ephpm offers none.
+
 ## The defect the Mac found in this project, not in the port
 
 Porting the build was the easy half. Running the suite found a real bug, and it is the kind this
@@ -135,23 +201,14 @@ while (true) { }
 under a one-second deadline. Alone, it passed in one second. In the suite, it never finished.
 
 The 99.8% is what identified it. A deadlock burns no CPU; a spinning loop means the signal never
-arrived. And the reason it never arrived is a platform difference that PHP hides:
+arrived. The mechanism is the one the reproducer above pins down: on Darwin a deadline lives in the
+single process-wide `ITIMER_PROF`, so another request's re-arm or shutdown wipes it out. What made it
+invisible on Linux is that Linux gets a genuinely per-thread timer, so the suite could not fail there.
 
-**`ZEND_MAX_EXECUTION_TIMERS` does not exist on Darwin.** `Zend/zend_max_execution_timer.c` uses
-`SYS_gettid` and `CLOCK_BOOTTIME`, so `configure` leaves the macro undefined — the macOS SDK says
-`/* #undef ZEND_MAX_EXECUTION_TIMERS */`. `zend_set_timeout()` therefore compiles to the
-`setitimer` fallback, and **`setitimer` is process-wide**: there is one `ITIMER_*` per process, not
-one per thread, so `zend_unset_timeout()` on *any* thread cancels the deadline of *every* thread.
-
-And it is called on any thread. `main/main.c`'s `OnUpdateTimeout` — the `max_execution_time` INI
-handler — calls `zend_unset_timeout()` and re-arms with whatever value it was handed, and
-`php_request_shutdown()` disarms again. Since the shim writes `max_execution_time` per request to
-publish that request's deadline, every request with a deadline was arming a process-wide timer that
-the next request to finish would cancel.
-
-The second half of the same defect is that the signal can land on the wrong thread. PHP's handler
-bails out of whatever that thread is executing, so a neighbour with no deadline can return 500
-carrying *this* request's "Maximum execution time of 1 second exceeded".
+An earlier draft of this section also claimed the signal could be delivered to the wrong thread and
+that a neighbour could return 500 carrying another request's fatal. The minimal reproducer does not
+show that, so it is retracted above; the risk is real in principle and is why ephpm neuters the timer,
+but it is not something this project measured.
 
 ### The fix, and why it is not platform-specific
 

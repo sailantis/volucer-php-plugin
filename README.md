@@ -779,42 +779,48 @@ scribble pattern and `32` is `sizeof(Bucket)`, so a hash's table size is being r
 block. A red test with a known cause beats a green one with a hidden bug; see
 [experiments/macos/MACOS.md](experiments/macos/MACOS.md) for what has been excluded and what is left.
 
-### macOS: two defects that only a Mac could show
+### macOS: the timeout defect, and how it was pinned down
 
-Both were found by running the suite on a real Mac with a real engine, not by reading.
+Found by running the suite on a real Mac with a real engine, then reduced to a standalone reproducer
+so the claim does not rest on this project's shim.
 
-**PHP's execution timer is per-thread on Linux and process-wide on macOS.** `ZEND_MAX_EXECUTION_TIMERS`
-does not exist on Darwin — `zend_max_execution_timer.c` uses `SYS_gettid` and `CLOCK_BOOTTIME` — so
-`zend_set_timeout()` falls back to `setitimer`, which is one timer for the whole process. Two failures
-follow:
+**PHP's execution timer is per-thread on Linux and process-wide on macOS, which makes a per-request
+deadline impossible to express with PHP's own API.** `Zend/Zend.m4` forces the feature off outside
+Linux and FreeBSD (`AS_CASE([$host_alias], [*linux*|*freebsd*],, [ZEND_MAX_EXECUTION_TIMERS=no])`), so
+Darwin compiles `zend_execute_API.c`'s `setitimer(ITIMER_PROF, …)` fallback — **one timer per
+process**. `php_execute_script()` arms it from the shared `max_execution_time` directive and
+`php_request_shutdown()` disarms it, so another request's deadline overwrites or clears this one's.
 
-- a request's deadline is cancelled by any *other* request finishing (`main.c`'s `OnUpdateTimeout`,
-  the `max_execution_time` handler, calls `zend_unset_timeout()`, as does `php_request_shutdown()`);
-- the signal can be delivered to a thread that never asked for a deadline, so an innocent request
-  returns 500 carrying a neighbour's "Maximum execution time" fatal.
+Measured with a ~200-line reproducer against the public embed API, no shim involved
+([`experiments/macos/repro-zts-timeout.c`](experiments/macos/repro-zts-timeout.c)): thread A asks for
+1 s and spins, thread B serves requests that each arm 5 s. Identical source, identical PHP 8.5.13 ZTS:
 
-Measured: `tests/engine.rs` hung for seventeen minutes at 99.8% CPU on this script —
+| platform | result |
+| --- | --- |
+| Linux | `A: timed out after 1000 ms (asked for 1 s)`, 3/3 runs |
+| macOS | never fires; the outer patience alarm kills it, 3/3 runs |
 
-```php
-<?php
-while (true) { }
-```
-
-— under a one-second deadline. It passed when run alone, because the cancellation needs a neighbour.
-The 99.8% is the tell: the loop was *spinning*, so no signal had ever arrived, which rules out a
-deadlock.
-
-The shim therefore never arms PHP's timer. `VPHP_INI_DEFAULTS` seeds `max_execution_time=0`, the
-per-request INI write uses `0` as well (writing the request's own value would publish it to the whole
-shared INI table), `vphp_disarm_php_timer()` clears whatever a host's `php.ini` armed, and one monitor
-thread raises the deadline as PHP's own interrupt on the owning thread — storing into that thread's
-executor globals, which is what PHP's Windows `tq_timer_cb` does. The fatal message, the bailout and
+The consequence here was `tests/engine.rs` spinning for seventeen minutes at 99.8% CPU. The shim
+therefore never arms PHP's timer. `VPHP_INI_DEFAULTS` seeds `max_execution_time=0`, the per-request
+INI write uses `0` as well (writing the request's own value would publish it to the whole shared INI
+table), `vphp_disarm_php_timer()` clears whatever a host's `php.ini` armed, and one monitor thread
+raises the deadline as PHP's own interrupt on the owning thread — storing into that thread's executor
+globals, which is what PHP's Windows `tq_timer_cb` does. The fatal message, the bailout and
 `PG(last_error_message)` are unchanged, because the interrupt still reaches `zend_timeout()` in
 `Zend/zend_execute_API.c`.
 
 Two tests in `tests/engine.rs` pin it, and both were sabotage-verified by restoring
 `zend_set_timeout()`: `a_deadline_fires_while_other_requests_are_running` and
 `a_timeout_is_delivered_only_to_the_request_that_armed_it`.
+
+This is a **known limitation, not an undiscovered upstream bug**, and `ephpm` reached it
+independently: its wrapper neuters `zend_set_timeout` via GNU ld `--wrap` and its entire
+native-timeout test file is `#![cfg(php_max_exec_timers)]`, i.e. **empty on macOS and Windows**, where
+the HTTP-layer timeout is the only ceiling. Two things follow. A host's own `max_execution_time` no
+longer limits anything here — `Request::timeout` is the only budget, because a process-wide timer
+cannot describe concurrent requests. And this plugin can offer a per-request budget on Darwin where
+ephpm offers none, which is precisely the "thread-safe signal forwarding layer" ephpm's wrapper lists
+as future work.
 
 **`-Wl,--export-dynamic` does not exist on Darwin**, and `ld64` rejects it outright
 (`ld: unknown option`). The Darwin spelling is `-export_dynamic`; `crates/volucer-php-ffi/build.rs` now
