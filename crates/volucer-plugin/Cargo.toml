@@ -12,3 +12,4 @@ repository.workspace = true
 # rather than here because a manifest is a promise the *host* enforces: the numbers in it are compared
 # against the module's own report, and the host is the side that refuses the mismatch.
 volucer-module.workspace = true
+thiserror.workspace = true

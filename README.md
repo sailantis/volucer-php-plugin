@@ -1061,6 +1061,72 @@ directory and nowhere else. A package that put the engine one directory down wor
 built it — where the SDK also put the engine on `PATH` — and fails on every other with a message about
 a missing library rather than about a broken package.
 
+### Installing a version, atomically
+
+A plugin root holds one directory per version, so several PHP builds can be installed side by side and
+a host selects one by version:
+
+```text
+/opt/volucer/plugins/
+  php-8.4.24/
+  php-8.5.13/
+```
+
+```text
+volucer-plugin install sums    out/php-8.5.13            # write SUMS
+volucer-plugin install verify  out/php-8.5.13            # check it before shipping
+volucer-plugin install install out/php-8.5.13 /opt/volucer/plugins
+```
+
+(`cargo run -p volucer-plugin --example install -- <verb> …` in a checkout.) The packaging step already
+writes `SUMS`, last, so the list covers the manifest and every file it produced.
+
+`SUMS` is `sha256`, two spaces, then the name — the format `sha256sum -c` already reads, sorted so two
+releases of identical content produce identical files:
+
+```text
+7211a9f3b4b0f8c0ec575e91777125c0e5ac612ffc3dea6ca7680575bb216900  php8ts.dll
+c63d4247e6e3f32097cd481956e399641d438e7ec06805bf7f3d266adf3d2667  plugin.toml
+45227bd5ba5f671fe16d16972684657e5d471fe16a78a91c466d07acbc53f579  volucer_php.dll
+```
+
+The install is ordered so that no failure is visible to a host:
+
+1. **verify the source** — a package is checked before anything is copied, because installing first and
+   checking afterwards leaves a bad package where the next start finds it;
+2. **refuse an occupied target** — `php-8.5.13` existing is an error, not an overwrite. Replacing a
+   version is meant to be a deliberate act (remove, then install), because a silent overwrite is how
+   two builds end up in one directory;
+3. **copy into a sibling staging directory** on the same filesystem, so the last step is a `rename`
+   rather than an interruptible recursive copy;
+4. **verify the staging copy** — a short write or a full disk produces a directory that looks right and
+   is not;
+5. **rename** into `php-<runtime>`, where the version comes from the package's own manifest rather than
+   from the caller.
+
+Only step 5 makes the package visible, so a crash, `Ctrl-C` or full disk anywhere earlier leaves the
+root exactly as it was, with no staging directory behind.
+
+Two refusals are worth knowing because they look pedantic and are not:
+
+- a file that is **present but not listed** in `SUMS` fails the install. `SUMS` is what the release
+  vouches for, and an extra file is either a packaging mistake or something added afterwards.
+- `SUMS` naming **itself** is refused. The first version of `write_sums` hashed its own previous
+  output, so the second run produced a list that could never verify — and the file still looked
+  plausible, which is why the test that caught it asserts on reproducibility rather than only on
+  success.
+
+**This is integrity, not authentication.** A digest proves the bytes match the archive; it does not
+prove who produced the archive. Anyone who can replace the package can replace `SUMS` with it. Signing
+needs a key and a trust decision that belongs to the deployment, and the installer says so rather than
+implying a guarantee it does not provide.
+
+The hash is hand-written ([`install.rs`](crates/volucer-plugin/src/install.rs)) rather than a `sha2`
+dependency, which is a deliberate trade: the crate has no hashing dependency and this is its only use.
+A hand-written SHA-256 is worth nothing without published vectors, so the FIPS 180-4 ones are in the
+unit tests — including the one-million-`a` case, which is what exercises padding and the length field
+— and a real 14 MB engine DLL was cross-checked against Windows' own `certutil`.
+
 Windows needed a second fix for the same reason. `LoadLibraryExW(path, NULL, 0)` resolves a DLL's
 dependencies against the **process** search order and *not* against the DLL's own directory, so the
 same "works on the build machine" failure applied even with the engine in the right place. Measured:

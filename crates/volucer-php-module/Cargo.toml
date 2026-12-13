@@ -31,3 +31,6 @@ volucer-php-sdk = { workspace = true }
 # The host side of the ABI: the loader, the manifest and the package verifier. From the workspace so
 # both repositories pin it in one place; the workspace manifest says why it is a path today.
 volucer-module.workspace = true
+# The installer, so the packaging example can emit the checksum list that `install` demands. A dev
+# dependency because the module itself never installs anything -- only the packaging step does.
+volucer-plugin.workspace = true

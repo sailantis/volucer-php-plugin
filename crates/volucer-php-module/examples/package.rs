@@ -183,6 +183,22 @@ capabilities = ["embedded", "worker", "per_request"]
         }
         return Err("the package does not describe itself; see above".to_string());
     }
+
+    // 6. The checksum list, last, so it covers the manifest and every file written above. Written
+    //    after verification because a `SUMS` file over a package that is already wrong is worse than
+    //    none: it makes the wrong state look vouched for.
+    let sums = volucer_plugin::install::write_sums(&out)
+        .map_err(|err| format!("writing the checksum list: {err}"))?;
+    let listed = std::fs::read_to_string(&sums)
+        .map(|text| text.lines().count())
+        .unwrap_or(0);
+    println!(
+        "  checksums   {} ({listed} file{})",
+        sums.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        if listed == 1 { "" } else { "s" }
+    );
     Ok(())
 }
 

@@ -283,6 +283,7 @@ dependencies = [
  "volucer-module",
  "volucer-php-ffi",
  "volucer-php-sdk",
+ "volucer-plugin",
 ]
 
 [[package]]
@@ -297,6 +298,7 @@ dependencies = [
 name = "volucer-plugin"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
  "volucer-module",
 ]
 
