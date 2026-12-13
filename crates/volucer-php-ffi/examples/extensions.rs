@@ -27,6 +27,12 @@ fn main() {
     println!("extension dir: {}", dir.display());
     println!("extension:     {module}");
 
+    // This directory holds the probe script below, and on a fresh machine it does not exist. It was
+    // previously only ever present because a caller had populated it with the extension under test,
+    // so writing into it failed with `NotFound` — a panic that reads as a missing engine rather than
+    // a missing directory. Whether an extension is actually there is reported by `loaded=` instead.
+    std::fs::create_dir_all(&dir).expect("create the extension directory");
+
     // Before start: these are PHP_INI_SYSTEM, so a run-time set would be refused.
     Engine::set_ini_entries(&format!(
         "extension_dir={}\nextension={module}\n",
