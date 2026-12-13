@@ -48,6 +48,12 @@ jobs:
         id: sdk
         run: |
           set -euo pipefail
+          # The runner service does not inherit a login shell's PATH, so a rustup toolchain in
+          # `~/.cargo/bin` is not on it by default. Adding it here keeps the workflow correct on any
+          # host rather than depending on how the machine happened to be set up.
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
           # A prebuilt SDK wins, keyed on version. A runner keeps one per PHP release so this job does
           # not rebuild an engine on every merge; `PHP_SDK_DIR` names the root.
           root="${PHP_SDK_DIR:-$HOME/php-sdk}"
