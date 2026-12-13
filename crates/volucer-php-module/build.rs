@@ -286,7 +286,17 @@ fn finish(
 ) {
     match status {
         Ok(status) if status.success() && output.is_file() => {
-            println!("cargo::rustc-env=VOLUCER_PROBE_EXTENSION={}", output.display());
+            // The path is published **relative to `OUT_DIR`**, and that is not tidiness. An absolute
+            // path becomes an input to cargo's fingerprint through `rustc-env`, so a job that restores a
+            // build cache from another machine reuses it and then looks for the fixture in a directory
+            // that does not exist on this one — silently, because the suite then reports "not built" and
+            // `VOLUCER_REQUIRE_PHP` turns it into a failure that names nothing. Measured on a
+            // GitHub-hosted runner restoring a cache written on another host.
+            let name = output
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            println!("cargo::rustc-env=VOLUCER_PROBE_EXTENSION={name}");
         }
         Ok(status) => println!(
             "cargo::warning=the extension-crash fixture did not link ({status}); command: {} {args} (object {}, output {})",

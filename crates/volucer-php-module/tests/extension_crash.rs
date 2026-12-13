@@ -169,11 +169,15 @@ fn body_for(case: &str) -> &'static str {
 /// demanded. Nothing here returns silently: the first version of this suite skipped all six cases and
 /// reported `ok` in 0.00s, which is the failure this repository keeps re-learning to guard against.
 fn fixture_extension() -> Option<PathBuf> {
-    let path = PathBuf::from(option_env!("VOLUCER_PROBE_EXTENSION")?);
-    let dir = path.parent()?.to_path_buf();
+    // The build script publishes only the file name, because an absolute path would travel through
+    // cargo's fingerprint into a restorable cache and then be wrong on any other machine. `OUT_DIR` is
+    // this crate's own build directory, which is where the build script wrote the fixture.
+    let name = option_env!("VOLUCER_PROBE_EXTENSION")?;
+    let dir = PathBuf::from(env!("OUT_DIR"));
+    let path = dir.join(name);
     if !path.is_file() {
         eprintln!(
-            "skip: the fixture extension is missing at {}",
+            "skip: the fixture extension is missing at {} (the build script did not produce it)",
             path.display()
         );
         return None;
