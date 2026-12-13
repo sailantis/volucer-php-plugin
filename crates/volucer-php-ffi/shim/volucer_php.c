@@ -756,10 +756,7 @@ static int engine_start_locked(void) {
      * zend_try is safe once the engine is up, and every later use in this file --
      * the warm-up request below, request setup, shutdown -- is after zend_startup()
      * has allocated the offset. */
-    zend_result rc = (zend_result)0;
-    zend_first_try {
-        rc = php_module_startup(&g_sapi_module, &vphp_worker_module_entry);
-    } zend_end_try();
+    zend_result rc = php_module_startup(&g_sapi_module, &vphp_worker_module_entry);
 
     if (rc != SUCCESS) {
         if (g_last_error[0] == '\0') {
