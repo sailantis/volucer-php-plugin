@@ -36,7 +36,7 @@ fn run_child() -> Option<()> {
     // job skip instead of failing while an engine job (which sets `VOLUCER_REQUIRE_PHP=1`) fails
     // rather than skipping. It was missing at first, and CI found it: on the stub build
     // `set_ini_entries` returns `-1`, so the panic read as "empty ini is rejected" rather than "no
-    // engine here" — a locally invisible failure, because a developer's machine always has one.
+    // engine here" â€” a locally invisible failure, because a developer's machine always has one.
     if !volucer_php_ffi::LINKED {
         volucer_php_ffi::require_engine_or_skip("this build has no PHP engine");
         // Printed to **stdout**, because that is what the parent inspects. A skip on stderr is
@@ -184,7 +184,7 @@ impl Child {
 
     /// Everything printed after `marker`, to the end of the child's output.
     ///
-    /// Needed for a multi-line value — the lifecycle report is one line per event — where
+    /// Needed for a multi-line value â€” the lifecycle report is one line per event â€” where
     /// [`marker`](Self::marker) would return only the first line and the assertion would then be
     /// looking at the wrong half of a correct report.
     fn tail(&self, marker: &str) -> Option<&str> {
@@ -349,7 +349,7 @@ fn the_lifecycle_report_says_what_started_and_what_stopped() {
     // down, so one reading carries the whole story.
     //
     // `tail` rather than `marker`: the report is several lines, and `marker` stops at the first one.
-    // That is how this assertion first failed — on a correct report whose second line was the stop.
+    // That is how this assertion first failed â€” on a correct report whose second line was the stop.
     let after = child
         .tail("AFTER:")
         .unwrap_or_else(|| panic!("no AFTER line in:\n{}", child.stdout));
@@ -414,7 +414,7 @@ fn a_declared_extension_that_loaded_is_not_refused() {
 /// that does not exist on this machine.
 ///
 /// This replaced a search across the developer's own PHP trees for an extension built against a
-/// different module API. That worked on one machine and skipped everywhere else — and a skip that
+/// different module API. That worked on one machine and skipped everywhere else â€” and a skip that
 /// reports `ok` is the defect this repository keeps finding.
 fn mismatch_extension() -> Option<(PathBuf, String)> {
     if !volucer_php_ffi::LINKED {
@@ -436,36 +436,28 @@ fn mismatch_extension() -> Option<(PathBuf, String)> {
     Some((dir, "volucer_mismatch".to_string()))
 }
 
-/// An extension directory whose extensions match this engine, and one name from it.
+/// An extension directory holding an extension that *does* load on this engine, and its name.
+///
+/// The probe fixture, which `build.rs` compiles against this SDK, rather than a search through the
+/// SDK's own `ext/` directory. The search worked on Windows -- the `windows.php.net` devel pack ships
+/// bundled extensions -- and failed in the engine job on Linux, where the embed build ships none:
+/// "the SDK ships no extension directory".
+///
+/// A fixture is also the better test. "An extension that loads is not reported as missing" should not
+/// depend on which optional extensions a vendor happened to bundle.
 fn working_extension() -> Option<(String, String)> {
     if !volucer_php_ffi::LINKED {
         volucer_php_ffi::require_engine_or_skip("this build has no engine");
         return None;
     }
-    let sdk = std::env::var_os("PHP_SDK_PATH").map(PathBuf::from)?;
-    let ext_dir = sdk.join("ext");
-    if !ext_dir.is_dir() {
-        volucer_php_ffi::require_engine_or_skip("the SDK ships no extension directory");
+    let dir = option_env!("OUT_DIR").map(PathBuf::from)?;
+    let Some(name) = option_env!("VOLUCER_PROBE_EXTENSION") else {
+        volucer_php_ffi::require_engine_or_skip("the probe fixture was not built");
+        return None;
+    };
+    if !dir.join(name).is_file() {
+        volucer_php_ffi::require_engine_or_skip("the probe fixture is not on disk");
         return None;
     }
-    for entry in std::fs::read_dir(&ext_dir).ok()?.filter_map(Result::ok) {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("dll"))
-        {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        // A few bundled DLLs are not loadable PHP extensions (`php8ts.dll` is the engine), so the
-        // prefix is the filter rather than the extension alone.
-        let Some(name) = stem.strip_prefix("php_") else {
-            continue;
-        };
-        return Some((ext_dir.display().to_string(), name.to_string()));
-    }
-    volucer_php_ffi::require_engine_or_skip("the SDK's extension directory holds no extension");
-    None
+    Some((dir.display().to_string(), "volucer_probe".to_string()))
 }
