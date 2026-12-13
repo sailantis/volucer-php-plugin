@@ -10,5 +10,7 @@ jobs:
       - name: Toolsets
         shell: pwsh
         run: |
-          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC" -Directory |
-            ForEach-Object { Write-Host "TOOLSET=$($_.Name)" }
+          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Directory | ForEach-Object { Write-Host "VS=$($_.FullName)" }
+          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "TOOLSET=$($_.Name)" }
+          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "BT=$($_.Name)" }
+          (Get-Item "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe" -ErrorAction SilentlyContinue).FullName | ForEach-Object { Write-Host "CL=$_" }
