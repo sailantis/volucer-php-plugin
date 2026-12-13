@@ -133,7 +133,9 @@ static int g_engine_running;
  * with TSRM for the life of the engine, because php_module_shutdown() runs every
  * module's MSHUTDOWN, and those read thread-local globals (ASSERTG, for one).
  * Freeing the engine thread's globals before module shutdown segfaults in the
- * first module that touches its own globals. */
+ * first module that touches its own globals. Cleared by vphp_engine_stop(), which
+ * is what lets a second start register afresh -- tsrm_shutdown() has deleted the
+ * TLS key by then, so nothing from the previous engine is still valid. */
 ZEND_TLS int g_engine_thread;
 static vphp_log_sink g_log_sink;
 static char g_last_error[512];
@@ -445,11 +447,11 @@ static void vphp_start_monitor(void) {
  * that the globals pointer is this thread's own copy. Returns 0 on success.
  *
  * **The slot's lifetime is one engine, not one thread.** `tsrm_shutdown()` frees every
- * thread's globals and is never followed by another `tsrm_startup()`
- * (`is_thread_shutdown` is a one-way flag), so after `Engine::stop()` the pointer this
- * stores — and `tsrm_get_ls_cache()` itself — refer to freed memory. The engine thread
- * is attached exactly once per process, before any request, so its slot is released in
- * `vphp_engine_stop()`; `vphp_deadline_unregister()` is harmless when it is already gone.
+ * thread's globals, so after `Engine::stop()` the pointer this stores — and
+ * `tsrm_get_ls_cache()` itself — refer to freed memory. It also deletes the TLS key and
+ * resets `tsrm_startup`'s latch, so the next startup is a real one and every thread must
+ * register again. `vphp_engine_stop()` therefore drops every slot, and
+ * `vphp_thread_attach()` must register before this reads `&EG()`.
  * This was a real bug: a restart left the old thread's slot armed, and the monitor wrote
  * into a freed `zend_executor_globals`. It showed up as an intermittent macOS crash in a
  * sibling test, which is what a stale pointer looks like from the outside. */
@@ -1441,13 +1443,54 @@ VPHP_API void vphp_engine_stop(void) {
      * `g_engine_thread` said "this thread is still registered with TSRM", which is only true
      * while an engine exists. Left set, a second `Engine::start()` skipped its own
      * registration and inherited a dead flag -- and, worse, kept its deadline slot pointing at
-     * the freed executor globals of the engine just stopped. `tsrm_shutdown()` frees every
-     * thread's globals and `is_thread_shutdown` is a one-way flag, so nothing that survived the
-     * stop is valid. Measured as an intermittent macOS crash inside an otherwise unrelated test:
-     * a stale pointer is only visible when something happens to be armed. */
+     * the freed executor globals of the engine just stopped. Measured as an intermittent macOS
+     * crash inside an otherwise unrelated test: a stale pointer is only visible when something
+     * happens to be armed. */
     g_engine_thread = 0;
     g_attached = 0;
     vphp_deadline_release_all();
+
+    /* **This call is what makes a second engine start possible, and its absence was the macOS
+     * restart use-after-free.**
+     *
+     * `php_module_shutdown()` ends with `zend_ini_global_shutdown()`, which destroys and frees
+     * `registered_zend_ini_directives` ([zend_ini.c:30](Zend/zend_ini.c)). Nothing re-creates it
+     * except `zend_ini_startup()`, and that is only ever called from `zend_startup()`, which a
+     * second `php_module_startup()` never reaches: both guard on `module_initialized`, which
+     * `php_module_shutdown()` has already cleared, so the second startup skips the whole
+     * zend_startup body -- ini startup included.
+     *
+     * What does still run is TSRM's thread-end handler. `zend_startup()` registers
+     * `zend_new_thread_end_handler` and `ts_resource_ex()` calls it whenever a thread is
+     * allocated ([TSRM.c:411](TSRM/TSRM.c)), so the second `php_tsrm_startup()`'s own
+     * `ts_resource(0)` reaches `zend_copy_ini_directives()`, which reads
+     * `registered_zend_ini_directives->nNumOfElements` ([zend_ini.c:170](Zend/zend_ini.c)) out of
+     * the block the first shutdown freed. Under `MallocScribble` that element count is
+     * `0x55555555`, and `zend_hash_init` reports it as
+     * `Possible integer overflow in memory allocation (1431655765 * 32 + 32)`. The stack, from
+     * `experiments/macos/repro-abort-stack.c`, which contains no Volucer code:
+     *
+     *   php_embed_init <- php_tsrm_startup <- ts_resource_ex <- zend_new_thread_end_handler
+     *     <- zend_copy_ini_directives <- _zend_hash_init <- zend_mm_panic <- abort
+     *
+     * `tsrm_shutdown()` is what clears the handler, because it NULLs both
+     * `tsrm_new_thread_begin_handler` and `tsrm_new_thread_end_handler` ([TSRM.c:229](TSRM/TSRM.c)).
+     * It also resets `tsrm_startup`'s `is_thread_shutdown` latch, so the next `tsrm_startup()`
+     * is a real startup rather than a no-op -- the opposite of the one-way latch this file
+     * previously assumed.
+     *
+     * `PHP` gets this right by construction: `php_embed_shutdown()` is
+     * `php_request_shutdown()`, `php_module_shutdown()`, `sapi_shutdown()`, `tsrm_shutdown()`
+     * ([php_embed.c:251](sapi/embed/php_embed.c)), and `repro-embed-restart.c` shows two full
+     * `php_embed_init`/`php_embed_shutdown` cycles completing on macOS under `MallocScribble`.
+     * Dropping the last step is the only difference, so it is the only thing that was wrong.
+     *
+     * Safe here, and the precondition is the one this function already documents: every lane has
+     * detached, so this thread is the last entry in TSRM's table and the only one whose storage
+     * `ts_free_resources` walks. */
+#ifdef ZTS
+    tsrm_shutdown();
+#endif
 
     report("stopped php %s, %u module%s shut down%s",
            PHP_VERSION,

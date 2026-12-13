@@ -763,21 +763,25 @@ Two limits are worth stating rather than discovering:
   ordinary `CI` job still tests the crate there with no engine linked.
 
 All three platforms have been run by hand against a real engine with `VOLUCER_REQUIRE_PHP=1`, so
-nothing skipped. Linux and Windows are **128 passed, 0 failed**, and `direct_load` passes on all
-three. Compiling on one platform is not the same thing as compiling on three — the deadline code
-added for macOS used `clock_gettime`, which MSVC does not have, and only building on Windows showed
-that.
+nothing skipped. All three are **128 passed, 0 failed**, and `direct_load` passes on all three.
+Compiling on one platform is not the same thing as compiling on three — the deadline code added for
+macOS used `clock_gettime`, which MSVC does not have, and only building on Windows showed that.
 
-**macOS is 109 passed, 1 failed**, and the failure is deliberate rather than tolerated. Restarting an
-engine in one process — `start`, serve, `stop`, `start` again — reads memory PHP's shutdown freed. It
-is pre-existing: the shim from before this work reproduces it, and so does the restart test with no
-deadline anywhere in it. Left alone it is a **SIGSEGV about one run in three**, which for eight
-consecutive runs looked like flakiness. `MallocScribble` makes it deterministic, so both
-`restart.rs` and `diagnostics.rs` set it for their child processes and now fail on every run with
-`Possible integer overflow in memory allocation (1431655765 * 32 + 32)` — `0x55555555` is the
-scribble pattern and `32` is `sizeof(Bucket)`, so a hash's table size is being read from a freed
-block. A red test with a known cause beats a green one with a hidden bug; see
-[experiments/macos/MACOS.md](experiments/macos/MACOS.md) for what has been excluded and what is left.
+The last macOS defect was a **restart use-after-free**: `start`, serve, `stop`, `start` again read
+memory PHP's shutdown had freed. It was pre-existing — the shim from before this work reproduced it,
+and so did the restart test with no deadline anywhere in it — and left alone it was a **SIGSEGV
+about one run in three**, which for eight consecutive runs looked like flakiness. `MallocScribble`
+made it deterministic, which is how it was finally pinned down; both `restart.rs` and
+`diagnostics.rs` now set it for their child processes, so the defect can never quietly come back as
+timing-dependent.
+
+The cause was a missing `tsrm_shutdown()`. `php_module_shutdown()` ends with
+`zend_ini_global_shutdown()`, which frees `registered_zend_ini_directives`; only `zend_startup()`
+re-creates it, and a second `php_module_startup()` never reaches `zend_startup()` because both guard
+on `module_initialized`. TSRM's thread-end handler still runs, though, so the second
+`php_tsrm_startup()` reached `zend_copy_ini_directives()` and read the freed hash's element count.
+`php_embed_shutdown()` ends with `tsrm_shutdown()` and drops the handler; see the "macOS" section
+below and [experiments/macos/MACOS.md](experiments/macos/MACOS.md).
 
 ### macOS: the timeout defect, and how it was pinned down
 

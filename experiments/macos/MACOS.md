@@ -289,10 +289,9 @@ visible rather than mysterious.
 ## A lifetime bug the deadline table introduced, and how it surfaced
 
 Adding a monitor that stores into other threads' executor globals introduced a hazard the first
-version did not handle: **`tsrm_shutdown()` frees every thread's globals, and `is_thread_shutdown`
-is a one-way flag — no second `tsrm_startup()` ever runs in the same process.** So everything a slot
-pointed at is invalid from `Engine::stop()` onward, and `g_engine_thread` was left set as well, so a
-second `start()` skipped its own thread registration.
+version did not handle: **`tsrm_shutdown()` frees every thread's globals, so nothing a slot points at
+survives `Engine::stop()`.** `g_engine_thread` was left set as well, so a second `start()` skipped
+its own thread registration.
 
 Two consequences, both real:
 
@@ -316,13 +315,12 @@ rather than only the exit code, because "the child chose to fail" and "the child
 SIGSEGV" send a reader to completely different places and previously looked identical.
 
 
-**A second, still-open defect — pre-existing, and the reason macOS is not yet a green platform.**
+**The second defect — the restart use-after-free, and the missing `tsrm_shutdown()`.**
 
-With the restart fixes in place, the restart case still fails on macOS. It is **pre-existing**: the
-shim from the previous commit reproduces it identically, and so does the *unmodified* two-round
-restart test (one un-timed request per round), which means it has nothing to do with deadlines.
-It is a use-after-free that a single `start/serve/stop` does not trigger and a second `start()`
-does:
+With the restart fixes in place, the restart case still failed on macOS. It was **pre-existing**: the
+shim from the previous commit reproduced it identically, and so did the *unmodified* two-round
+restart test (one un-timed request per round), which means it had nothing to do with deadlines. It
+was a use-after-free that a single `start/serve/stop` did not trigger and a second `start()` did:
 
 - one round: clean;
 - two rounds: **SIGSEGV**, roughly one run in three — which is why eight consecutive full-suite
@@ -330,20 +328,59 @@ does:
 - two rounds with `MallocScribble=1 MallocErrorAbort=1`: deterministic, every run:
   `Possible integer overflow in memory allocation (1431655765 * 32 + 32)`. `1431655765` is
   `0x55555555`, the byte the allocator writes into freed memory, and `32` is `sizeof(Bucket)`, so
-  a hash's `nTableSize` field is being read from a freed block.
+  a hash's `nTableSize` field was being read from a freed block.
 
 Excluded by measurement, each by changing one thing and rebuilding: the deadline monitor (the
-pre-change shim fails identically), `install_exit_observer()` (making it a no-op changes nothing),
-`SG(server_context)`, and re-running `zend_signal_startup()` on the second start. What remains is
-TSRM storage that `tsrm_shutdown()` frees while something still reaches it — `tsrm_shutdown()`'s
-own `is_thread_shutdown` flag is a one-way latch and is never reset, so a second
-`php_tsrm_startup()` is already suspect.
+pre-change shim failed identically), `install_exit_observer()` (making it a no-op changed nothing),
+`SG(server_context)`, and re-running `zend_signal_startup()` on the second start.
 
-**The test now fails deterministically instead of one run in three**, because
-`restart.rs`'s child harness sets `MallocScribble`/`MallocErrorAbort` on macOS. A defect that shows
-up one run in three is the worst state for a test to be in: it reads as flakiness and a retry
-"fixes" it. This is deliberately a red test with a known cause rather than a green one with a
-hidden bug.
+**The theory in this document was wrong.** It said TSRM's `is_thread_shutdown` was a one-way latch
+that no second `tsrm_startup()` reset. It is not: `tsrm_startup()` sets it back to `false`
+([TSRM.c:129](TSRM/TSRM.c)). The flag was a reasonable suspect and it was still false, which is
+exactly why the next step was to stop theorising and get a stack.
+
+**Two reproducers, neither containing any Volucer code, settled it:**
+
+- [`repro-embed-restart.c`](repro-embed-restart.c) runs `php_embed_init` → execute →
+  `php_embed_shutdown` twice. It completes both cycles on macOS, under `MallocScribble`. So PHP's
+  own embed API *does* support a restart on this platform.
+- [`repro-shutdown-steps.c`](repro-shutdown-steps.c) runs the same startup twice but tears down with
+  `php_module_shutdown` + `sapi_shutdown`, which is what the shim did. Cycle 2 aborts with the same
+  `1431655765 * 32 + 32`. Adding `tsrm_shutdown()` — the last line of `php_embed_shutdown()` —
+  makes it pass.
+
+The stack, from [`repro-abort-stack.c`](repro-abort-stack.c) (a `SIGABRT` handler calling
+`backtrace(3)`, because lldb cannot attach on this host and `/cores` is empty):
+
+```
+php_embed_init <- php_tsrm_startup <- ts_resource_ex <- zend_new_thread_end_handler
+  <- zend_copy_ini_directives <- _zend_hash_init <- zend_mm_panic <- abort
+```
+
+The chain: `php_module_shutdown()` ends with `zend_ini_global_shutdown()`, which destroys and frees
+`registered_zend_ini_directives` ([zend_ini.c:30](Zend/zend_ini.c)). Only `zend_ini_startup()`
+re-creates it, and that runs only from `zend_startup()`, which a second `php_module_startup()` never
+reaches — both guard on `module_initialized`, which the first shutdown cleared. But TSRM's
+thread-end handler is still registered, so the second `php_tsrm_startup()`'s own `ts_resource(0)`
+calls it, and `zend_copy_ini_directives()` reads `registered_zend_ini_directives->nNumOfElements`
+([zend_ini.c:170](Zend/zend_ini.c)) out of freed memory. `tsrm_shutdown()` is what clears the handler
+(it NULLs `tsrm_new_thread_end_handler`, [TSRM.c:229](TSRM/TSRM.c)) and resets the latch.
+
+The fix is one call at the end of `vphp_engine_stop()`. Its precondition is the one that function
+already documented: every lane has detached, so the stopping thread is the last entry in TSRM's
+table and the only one whose storage `ts_free_resources` walks.
+
+The test is sabotage-verified, by [`sabotage-tsrm.sh`](sabotage-tsrm.sh). Removing the
+`tsrm_shutdown()` call and rebuilding the ffi crate fails
+`an_engine_can_be_started_stopped_and_started_again` every run with the message above; restoring it
+passes. That step is necessary in both directions — `cc` does not track the shim's includes, so a
+`.c` edit alone leaves a stale artifact and the test passes for the wrong reason, which happened once
+during this investigation and was caught by checking `nm -u … | grep tsrm_shutdown`.
+
+`restart.rs`'s child harness still sets `MallocScribble`/`MallocErrorAbort` on macOS. A defect that
+shows up one run in three is the worst state for a test to be in — it reads as flakiness and a retry
+"fixes" it — so the instrumentation stays as a tripwire now that the defect is fixed.
+
 
 ## Consequences for the workflow
 
