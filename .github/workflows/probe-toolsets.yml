@@ -1,0 +1,19 @@
+name: probe toolsets
+
+# Temporary: find out which MSVC toolsets a GitHub-hosted Windows runner actually has, so the
+# extension-crash fixture can be compiled with a linker the engine accepts. Deleted after one run.
+on:
+  workflow_dispatch:
+
+jobs:
+  list:
+    runs-on: windows-latest
+    steps:
+      - name: Toolsets
+        shell: pwsh
+        run: |
+          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC" -Directory |
+            ForEach-Object { "toolset: $($_.Name)" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -latest -products * -property installationVersion
+          & $vswhere -latest -products * -property catalog_productDisplayVersion
