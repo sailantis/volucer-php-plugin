@@ -152,7 +152,12 @@ fn link_engine(sdk: &Sdk) {
             let stem = stem.strip_prefix("lib").unwrap_or(stem);
             println!("cargo::rustc-link-lib=dylib={stem}");
         }
-        link_unix_system_libs();
+        if cfg!(target_os = "macos") {
+            link_macos_shared(&sdk.lib_dir);
+        } else {
+            link_linux_shared(&sdk.lib_dir);
+            link_unix_system_libs();
+        }
         return;
     }
 
@@ -162,12 +167,55 @@ fn link_engine(sdk: &Sdk) {
     link_unix_system_libs();
 }
 
+/// The link arguments a **shared** engine needs on macOS, and they are much fewer than on Linux.
+///
+/// Measured, because the naive port failed:
+///
+/// ```text
+/// error: linking with `cc` failed: exit status: 1
+///   = note: ld: library not found for -lssl
+/// ```
+///
+/// The `-lssl -lcrypto -lsqlite3 -lz -lonig` list that Linux needs is unnecessary here and actively
+/// wrong: against `libphp.dylib` those libraries are already named in the engine's own load commands,
+/// so an object that only calls Zend symbols links with `-lphp` alone. Verified by linking a probe
+/// with nothing but `-lphp` and inspecting `otool -L`: the result names `@rpath/libphp.dylib` and
+/// `libSystem`, and no undefined symbol remains. The libraries themselves also live under
+/// `/opt/local/libexec/openssl3/lib` and `/opt/local/lib`, which ld64 does not search, so keeping the
+/// list would mean adding MacPorts prefixes for no benefit.
+///
+/// What *is* needed is a run-time search path: the engine's `install_name` is `@rpath/libphp.dylib`,
+/// and this crate's tests and examples link it as a dylib. Without an rpath they fail to start with
+/// `dyld: Library not loaded` — the macOS form of the `LD_LIBRARY_PATH` failure recorded for Linux.
+fn link_macos_shared(lib_dir: &std::path::Path) {
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+}
+
+/// The same run-time search path for an ELF build, which needs it for the opposite reason: the CI
+/// job sets `LD_LIBRARY_PATH` because there is no rpath, and a test binary that cannot find
+/// `libphp.so` exits 127 with a message that reads like a missing test.
+fn link_linux_shared(lib_dir: &std::path::Path) {
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+}
+
 /// The libraries a static `libphp.a` still needs from the system.
 ///
 /// `onig` matters: Debian's `libonig-dev` ships only `libonig.so`, so a static PHP build's
 /// `ext/mbstring/php_mbregex.o` leaves ~56 `onig_*` symbols unresolved. Linking it is required,
 /// and it is a run-time dependency rather than a link-only one.
 fn link_unix_system_libs() {
+    // **Where those libraries live is platform-specific.** Linux distributions put them in the
+    // default search path; on macOS the system provides only `sqlite3`, `z` and the stubs for `m`,
+    // `pthread` and `dl`, while `ssl`, `crypto` and `onig` come from MacPorts, which ld64 does not
+    // search. Measured: without these two paths a link against a static engine fails on `-lonig`,
+    // and OpenSSL 3 lives under `libexec` rather than `lib`.
+    if cfg!(target_os = "macos") {
+        for dir in ["/opt/local/libexec/openssl3/lib", "/opt/local/lib"] {
+            if std::path::Path::new(dir).is_dir() {
+                println!("cargo::rustc-link-search=native={dir}");
+            }
+        }
+    }
     for lib in [
         "ssl", "crypto", "sqlite3", "z", "onig", "m", "pthread", "dl",
     ] {
@@ -175,7 +223,19 @@ fn link_unix_system_libs() {
     }
     // A static host must export the engine's symbols to the dynamic symbol table, or a shared
     // extension loaded later cannot resolve anything from it. See the module docs.
-    println!("cargo::rustc-link-arg=-Wl,--export-dynamic");
+    //
+    // **The spelling is not portable.** ld64 rejects the GNU form outright — measured on an Intel Mac
+    // with macOS 12.7.6 and Apple clang 14:
+    //
+    //     ld: unknown option: --export-dynamic
+    //
+    // so a build that passed only the GNU flag could not link on macOS at all, and the error named a
+    // linker option rather than the crate. Darwin's equivalent is `-export_dynamic`.
+    if cfg!(target_os = "macos") {
+        println!("cargo::rustc-link-arg=-Wl,-export_dynamic");
+    } else {
+        println!("cargo::rustc-link-arg=-Wl,--export-dynamic");
+    }
 }
 
 fn link_windows_system_libs(lib_dir: &std::path::Path) {

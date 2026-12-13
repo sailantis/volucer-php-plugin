@@ -432,6 +432,153 @@ fn a_thread_serves_another_request_afterwards() {
     assert_eq!(second.body, b"two");
 }
 
+/// **A deadline fires even while other requests are running.**
+///
+/// This is the macOS defect, pinned. PHP's timeout is `setitimer` on Darwin — process-wide, not
+/// per-thread as on Linux — and `main.c`'s `OnUpdateTimeout` (`max_execution_time`'s INI handler)
+/// calls `zend_unset_timeout()`, as does `php_request_shutdown()`. So on macOS a request without a
+/// deadline that *finishes* beside this one cancels its timer, and the loop below runs for ever.
+///
+/// Measured before the fix: this exact script, under a one-second deadline, ran for seventeen
+/// minutes at 99.8% CPU while the suite was running. It passed when run alone, which is why an
+/// ordinary green run could not see it. The `assert!(elapsed < 30)` is what turns "it finished"
+/// into "it finished because the deadline fired" — a hang is not a test failure, it is a CI job
+/// that never ends, and the two should not be confusable.
+#[test]
+fn a_deadline_fires_while_other_requests_are_running() {
+    if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+
+    let script = write(
+        &scratch("deadline-under-load"),
+        "index.php",
+        r#"<?php
+echo "started";
+while (true) { }
+"#,
+    );
+
+    // The neighbours are what the defect needs: requests with no deadline, finishing while this
+    // one is still running.
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for neighbour in 0..3 {
+            let source = format!(r#"<?php echo "neighbour {neighbour}";"#);
+            scope.spawn(move || {
+                let path = write(
+                    &scratch("deadline-under-load-neighbour"),
+                    "index.php",
+                    &source,
+                );
+                for _ in 0..20 {
+                    let thread = engine().attach().expect("neighbour attaches");
+                    let response = thread.execute(&path, &get(&path)).expect("neighbour runs");
+                    assert_eq!(
+                        response.status, 200,
+                        "a neighbour without a deadline must not be given this request's timeout"
+                    );
+                }
+            });
+        }
+
+        let mut request = get(&script);
+        request.timeout = Some(1);
+        let thread = engine().attach().expect("thread attaches");
+        let response = thread.execute(&script, &request).expect("request runs");
+        assert_eq!(response.status, 500);
+        assert_eq!(
+            response.outcome,
+            Outcome::Timeout,
+            "the deadline must fire on the request that armed it, even under load"
+        );
+    });
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "the deadline took {elapsed:?}; a process-wide timer that another request disarmed is the \
+         only way this request finishes this slowly"
+    );
+}
+
+/// **A deadline must not be delivered to a thread that did not arm it.**
+///
+/// The other half of the same macOS defect. `setitimer` is process-wide and `zend_timeout_handler()`
+/// bails out of whatever that thread is executing, so the signal can land on an innocent neighbour.
+/// Measured before the fix, with this shape of test: a neighbour's request came back 500 carrying
+/// *this* request's "Maximum execution time of 1 second exceeded".
+///
+/// **The neighbours sleep for longer than the owner's deadline on purpose.** That is what makes the
+/// delivery deterministic rather than a race: the signal is raised while every neighbour is inside
+/// PHP, in `usleep()`, so a mis-delivered interrupt is seen on the very next opcode boundary. An
+/// earlier version of this test had the neighbours finish quickly, and it passed even with the
+/// process-wide timer restored — the signal simply arrived when no neighbour was in the interpreter
+/// to receive it. A test that only fails sometimes is not a guard.
+#[test]
+fn a_timeout_is_delivered_only_to_the_request_that_armed_it() {
+    if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+
+    let slow = write(
+        &scratch("timeout-owner"),
+        "index.php",
+        r#"<?php
+echo "the deadlined request";
+while (true) { }
+"#,
+    );
+
+    let (owner, neighbours) = std::thread::scope(|scope| {
+        let owner = scope.spawn(|| {
+            let mut request = get(&slow);
+            request.timeout = Some(1);
+            let thread = engine().attach().expect("owner attaches");
+            thread.execute(&slow, &request).expect("owner runs")
+        });
+
+        let neighbours: Vec<Response> = (0..4)
+            .map(|index| {
+                scope.spawn(move || {
+                    // 2 s inside the interpreter, so the owner's 1 s deadline is guaranteed to be
+                    // raised while this thread is executing PHP.
+                    let source = format!(r#"<?php usleep(2000000); echo "neighbour {index}";"#);
+                    let path = write(&scratch("timeout-neighbour"), "index.php", &source);
+                    let thread = engine().attach().expect("neighbour attaches");
+                    thread.execute(&path, &get(&path)).expect("neighbour runs")
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("neighbour joins"))
+            .collect();
+
+        (owner.join().expect("owner joins"), neighbours)
+    });
+
+    assert_eq!(
+        owner.outcome,
+        Outcome::Timeout,
+        "the deadlined request must report its own timeout"
+    );
+    for (index, response) in neighbours.iter().enumerate() {
+        assert_eq!(
+            response.status,
+            200,
+            "neighbour {index} was given the owner's fatal: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            response.outcome,
+            Outcome::Ok,
+            "neighbour {index} must not be told it timed out; it has no deadline"
+        );
+    }
+}
+
 #[test]
 fn a_second_engine_is_refused() {
     if !LINKED {

@@ -102,6 +102,24 @@ fn main() {
     } else if cfg!(target_os = "macos") {
         println!("cargo::rustc-link-arg=-Wl,-rpath,@loader_path");
     }
+    // **A development fallback, appended rather than substituted.** `@loader_path`/`$ORIGIN` describe
+    // the *installed* layout, where the engine is copied beside the module — so a freshly built
+    // `target/release/libvolucer_php.dylib` finds nothing, because the engine is still in the SDK.
+    // Measured on macOS, with the shipped rpath only:
+    //
+    //     dlopen(...): Library not loaded: '@rpath/libphp.dylib'
+    //       Reason: tried: '.../target/release/libphp.dylib' (no such file), ...
+    //
+    // The Linux equivalent is the `error while loading shared libraries` / exit 127 the engine CI job
+    // works around with `LD_LIBRARY_PATH`, which "reads like a missing test rather than a missing
+    // search path". Naming the SDK directory here makes `direct_load` and the suites run with no
+    // environment set up, and costs nothing at deployment: the loader tries `@loader_path` first, and
+    // a build-machine path that does not exist on the server is simply another miss.
+    if let Some(dir) = sdk.root.join("lib").to_str() {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            println!("cargo::rustc-link-arg=-Wl,-rpath,{dir}");
+        }
+    }
 
     build_fixture_extension(
         &sdk,
@@ -323,7 +341,25 @@ fn build_fixture_extension(sdk: &volucer_php_sdk::Sdk, fixture: &Fixture, env_va
         );
         return;
     }
-    link.arg("-shared").arg(&object).arg("-o").arg(&output);
+    if cfg!(target_os = "macos") {
+        // **A PHP extension on Darwin is a loadable *bundle*, not a shared library, and ld64 refuses
+        // undefined symbols unless told otherwise.** Measured on an Intel Mac (macOS 12.7.6, Apple clang
+        // 14): `-shared` produces `Mach-O 64-bit dynamically linked shared library`, while
+        // `-bundle -undefined dynamic_lookup` produces `Mach-O 64-bit bundle` with the Zend symbols left
+        // for the host to provide. The `dynamic_lookup` half is required because a bundle is *supposed*
+        // to resolve `_emalloc_80` from the engine that loads it, and ld64 treats that as an error by
+        // default. Without it the fixture does not link, and because a failed fixture is a warning
+        // rather than an error, the suite would report a skip and `VOLUCER_REQUIRE_PHP` would turn it
+        // into a failure that names no cause.
+        link.arg("-bundle")
+            .arg("-undefined")
+            .arg("dynamic_lookup")
+            .arg(&object)
+            .arg("-o")
+            .arg(&output);
+    } else {
+        link.arg("-shared").arg(&object).arg("-o").arg(&output);
+    }
     let status = link.status();
     let rendered: Vec<String> = link
         .get_args()

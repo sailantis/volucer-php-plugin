@@ -1,0 +1,208 @@
+# macOS: what porting this plugin actually required
+
+The plan's remaining item was "macOS with an engine". This is the record of doing it — what was
+assumed, what was measured, and what had to change. Host: Intel Mac, macOS 12.7.6 Monterey,
+8 cores, 16 GiB, Apple clang 14, MacPorts 2.12 at `/opt/local`, no Homebrew.
+
+The point of the exercise was stated up front: this repository's recurring defect is a
+green run that could not have failed. Every claim below was produced by running something on
+the Mac, and where a check could pass for the wrong reason the record says how it was sabotaged.
+
+## The toolchain that is not there
+
+`ssh` runs a **non-login** shell, so MacPorts at `/opt/local/bin` is not on `PATH` and
+`command -v port` reports nothing even though MacPorts is installed and working. Every script
+here sets `PATH` explicitly rather than relying on a login shell — an `ssh`-driven run and a
+terminal session otherwise disagree about whether the toolchain exists.
+
+No Homebrew. `scripts/build-php-sdk.sh` assumed Debian throughout.
+
+## Ports required, and the names that differ
+
+| need | Debian package | MacPorts port | note |
+| --- | --- | --- | --- |
+| mbstring regex | `libonig-dev` | `oniguruma6` | **`oniguruma` is "Port not found"** on MacPorts 2.12; the port is split by ABI |
+| OpenSSL | `libssl-dev` | `openssl3` | headers under `libexec/openssl3`, not `include/` |
+| `sqlite3.pc` | `libsqlite3-dev` | `sqlite3` | macOS ships `sqlite3.h` in the SDK but **no `.pc` file**, so `--with-pdo-sqlite` fails |
+| pkg-config | `pkg-config` | `pkgconfig` | |
+
+Measured failure without `sqlite3`: `configure: error: Package requirements (sqlite3 >= 3.7.17)
+were not met: No package 'sqlite3' found`. The header being present is not enough — PHP 8.5 asks
+pkg-config for it.
+
+## `nm` and `readelf` do not exist in the form the script used
+
+Three separate breakages, each of which produces a *pass* rather than an error:
+
+1. **`nm -D` rejects Mach-O**: `error: libphp.dylib: File format has no dynamic symbol table`.
+2. **No `readelf` at all.** The SONAME check silently became the "no SONAME" warning branch.
+3. **Mach-O prefixes C symbols with `_`.** The script matches `" $symbol$"`, which cannot match
+   `_php_embed_init`. Combined with (1) producing an empty capture, every symbol check
+   *reported the symbol missing* on a real, working engine — or, with the `-D` dropped, would
+   report it present for the wrong reason.
+
+This is the same class of defect as the SIGPIPE bug found earlier: the assertion does not fail
+loudly, it fails in the direction that makes the artifact look wrong. The port therefore matches
+the *table*, not the tool: `nm -g` for both, `_`-prefixed on Darwin, `otool -D` in place of
+`readelf`, and the checks are exercised against a real engine and a deliberately-absent symbol.
+
+## Link flags: `--export-dynamic` is rejected by ld64
+
+Measured on this host:
+
+```
+$ clang -o probe probe.c -Wl,--export-dynamic
+ld: unknown option: --export-dynamic
+clang: error: linker command failed with exit code 1
+```
+
+The Darwin spelling is `-Wl,-export_dynamic`. `crates/volucer-php-ffi/build.rs` passed the GNU
+spelling unconditionally, so **the `volucer-php-ffi` crate could not have linked on macOS at
+all** — the static-engine path would have failed at link time with a message naming a linker
+option rather than the crate.
+
+A PHP extension on Darwin also needs `-undefined dynamic_lookup` (or an explicit engine on the
+link line) because a bundle is allowed to leave Zend symbols unresolved until the host provides
+them; ld64 refuses undefined symbols by default. Measured: `-bundle -undefined dynamic_lookup`
+links, and `file` confirms `Mach-O 64-bit bundle`.
+
+## What the engine is called, and why that matters
+
+`--enable-embed=shared` on Darwin produces **both** `libs/libphp.dylib` **and**
+`libs/libphp.so` — the latter a Mach-O shared library with a `.so` name. The SDK inspector
+already accepted either name, so that part needed no change.
+
+Its `install_name` is `@rpath/libphp.dylib`. That is what makes the module crate's
+`-Wl,-rpath,@loader_path` (already present, and the correct Darwin spelling) do the right thing:
+a module loaded from a plugin package resolves the engine beside itself. On Linux the same line
+is `$ORIGIN`.
+
+**But `@loader_path` describes the installed layout, not a build tree.** The first
+`direct_load` on this host failed:
+
+```
+direct load: FAIL: dlopen(.../target/release/libvolucer_php.dylib): Library not loaded:
+'@rpath/libphp.dylib'
+  Referenced from: '.../target/release/libvolucer_php.dylib'
+  Reason: tried: '.../target/release/libphp.dylib' (no such file), ...
+```
+
+The engine is in the SDK at that point, not beside the module — deployment copies it, a build tree
+does not. The fix is to **append** the SDK's `lib` directory as a second rpath: the loader tries
+`@loader_path` first, so a deployed package still resolves its own copy, and a build tree works
+with no `DYLD_LIBRARY_PATH`. The Linux build had the same latent problem and papered over it with
+`LD_LIBRARY_PATH` in the CI job; `link_linux_shared` now emits the rpath for the same reason.
+
+## Linking against a *shared* engine needs fewer libraries, not more
+
+Porting `link_unix_system_libs` verbatim failed:
+
+```
+error: linking with `cc` failed: exit status: 1
+  = note: ld: library not found for -lssl
+```
+
+`-lssl -lcrypto -lsqlite3 -lz -lonig` is how the static path resolves PHP's dependencies, and on
+Debian those live in the default search path. On macOS they are in MacPorts' `/opt/local/lib` and
+`/opt/local/libexec/openssl3/lib`, which ld64 does not search.
+
+The important measurement is that they are **not needed at all** against a shared engine: those
+libraries are already named in `libphp.dylib`'s own load commands, so an object calling only Zend
+symbols links with `-lphp` alone. Verified by linking a probe with nothing but `-lphp` and reading
+`otool -L` — the result names `@rpath/libphp.dylib` and `libSystem`, with no undefined symbol left.
+So the macOS shared path links fewer libraries than Linux, and that is a fact about the container
+rather than an omission.
+
+## The SDK built here is not relocatable
+
+Engine dependencies are absolute MacPorts paths (`/opt/local/libexec/openssl3/lib/libssl.3.dylib`
+and friends), so an SDK built here works only on a host with those ports installed. That is a
+packaging fact, recorded rather than solved — the alternative is statically linking OpenSSL into
+the engine, which changes what a package ships.
+
+## The defect the Mac found in this project, not in the port
+
+Porting the build was the easy half. Running the suite found a real bug, and it is the kind this
+repository is organised against: **it passed on Linux and would have passed a green macOS run.**
+
+`tests/engine.rs` hung. Seventeen minutes, 99.8% CPU, one test:
+
+```php
+<?php
+while (true) { }
+```
+
+under a one-second deadline. Alone, it passed in one second. In the suite, it never finished.
+
+The 99.8% is what identified it. A deadlock burns no CPU; a spinning loop means the signal never
+arrived. And the reason it never arrived is a platform difference that PHP hides:
+
+**`ZEND_MAX_EXECUTION_TIMERS` does not exist on Darwin.** `Zend/zend_max_execution_timer.c` uses
+`SYS_gettid` and `CLOCK_BOOTTIME`, so `configure` leaves the macro undefined — the macOS SDK says
+`/* #undef ZEND_MAX_EXECUTION_TIMERS */`. `zend_set_timeout()` therefore compiles to the
+`setitimer` fallback, and **`setitimer` is process-wide**: there is one `ITIMER_*` per process, not
+one per thread, so `zend_unset_timeout()` on *any* thread cancels the deadline of *every* thread.
+
+And it is called on any thread. `main/main.c`'s `OnUpdateTimeout` — the `max_execution_time` INI
+handler — calls `zend_unset_timeout()` and re-arms with whatever value it was handed, and
+`php_request_shutdown()` disarms again. Since the shim writes `max_execution_time` per request to
+publish that request's deadline, every request with a deadline was arming a process-wide timer that
+the next request to finish would cancel.
+
+The second half of the same defect is that the signal can land on the wrong thread. PHP's handler
+bails out of whatever that thread is executing, so a neighbour with no deadline can return 500
+carrying *this* request's "Maximum execution time of 1 second exceeded".
+
+### The fix, and why it is not platform-specific
+
+The shim no longer uses PHP's timer at all, on any platform — one code path is better than two, and
+the Linux timer is a thing PHP may change again.
+
+- `VPHP_INI_DEFAULTS` seeds `max_execution_time=0`, and the per-request INI write stores `0` as
+  well. The write is still needed because it resets the modification stack, but writing the
+  request's own value would publish it to the *shared* table — which is how the last request to run
+  decided everybody's deadline.
+- `vphp_disarm_php_timer()` clears anything a host's own `php.ini` armed, at request begin and again
+  before the script runs.
+- A monitor thread raises each deadline on the thread that armed it, by storing into **that
+  thread's executor globals** — `ZEND_MODULE_GLOBALS_BULK(executor)`, then `vm_interrupt` and
+  `timed_out`. This is not a trick invented here: it is what PHP's own Windows implementation does
+  (`tq_timer_cb` in `Zend/zend_execute_API.c` receives a `zend_executor_globals *` and stores
+  through it).
+- The VM then raises `zend_timeout()` in the timed thread, between opcodes and on its own stack, so
+  the fatal message, the bailout and `PG(last_error_message)` are byte-for-byte what a native
+  timeout produces — which is what keeps `vphp_request_execute`'s
+  `strncmp(…, "Maximum execution time of", 25)` recognising it, and what keeps the existing timeout
+  test passing unchanged.
+
+Each attached thread owns a slot in a fixed table, taken at `vphp_thread_attach()` and released in
+`vphp_thread_detach()` **before** TSRM frees the globals — a stale pointer there is a write into
+freed memory.
+
+### The two regression tests, and how they were sabotaged
+
+`crates/volucer-php-ffi/tests/engine.rs` gains two cases:
+
+| Case | What it pins |
+|---|---|
+| `a_deadline_fires_while_other_requests_are_running` | the deadline fires even while requests without one are finishing, and asserts **elapsed < 30 s**, because a hang is not a test failure — it is a CI job that never ends, and the two must not be confusable |
+| `a_timeout_is_delivered_only_to_the_request_that_armed_it` | the owner reports `Timeout` and four neighbours, each sleeping 2 s **inside the interpreter**, all report `Ok` |
+
+Both were verified by restoring `zend_set_timeout()` in `vphp_request_begin` and rebuilding
+(`experiments/macos/sabotage-timeout.sh`). Under that sabotage both **hang**, which is the defect's
+own signature — and the script asserts that the rebuilt binary is the sabotaged one, because the
+first version of it ran a stale build and reported "PASSED", which reads exactly like a test that
+cannot catch the bug.
+
+The neighbour test was rewritten once for the same reason. Its first version let the neighbours
+finish quickly and it *passed under the sabotage*: the signal arrived when no neighbour happened to
+be inside the interpreter. Making them sleep past the owner's deadline is what makes the delivery
+deterministic.
+
+## Consequences for the workflow
+
+The `php-engine.yml` Linux job installs Debian `-dev` packages and expects `libphp.so`. A macOS
+job cannot use either the runner image or those package names, and this Mac is a developer
+machine rather than a GitHub runner. The gap this item closes is therefore "the code and the
+scripts are platform-correct and measured on macOS", not "CI runs it there" — a hosted macOS
+runner could take the same steps, but nothing in this record has been exercised on one.

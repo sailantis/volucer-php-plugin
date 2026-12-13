@@ -234,6 +234,12 @@ php8ts.dll                             the shared ZTS engine
 `php8embed.lib` and no engine, so it **cannot link**. Merging the devel pack into the release zip of
 the *same version* is what turns it into an SDK.
 
+A **shared** Unix build produced by `scripts/build-php-sdk.sh` is the same `UnixDevel` shape, and
+the engine's name differs by platform: `lib/libphp.so` on Linux, `lib/libphp.dylib` on macOS. Darwin
+actually writes both, with identical content; the inspector accepts either. On macOS the dylib's
+`install_name` is `@rpath/libphp.dylib`, which is what makes the module's `@loader_path` rpath
+resolve it from a plugin package — see [experiments/macos/MACOS.md](experiments/macos/MACOS.md).
+
 Check any directory before building:
 
 ```sh
@@ -749,8 +755,57 @@ Two limits are worth stating rather than discovering:
 
 - **One PHP version per platform.** Both matrices build `8.5.13`. Side-by-side versions are the point
   of the packaging phase, which is what will widen it.
-- **Linux and Windows only.** macOS has no scheduled engine run; the ordinary `CI` job still tests the
-  crate there, but with no engine linked.
+- **CI runs Linux and Windows; macOS is measured but not scheduled.** macOS has no scheduled engine
+  run, because the only Mac available is a developer machine rather than a runner. It is no longer
+  untested, though: the engine is built, linked and serving requests on macOS 12.7.6 (Intel), and
+  doing so found three defects that a Linux-only suite could not have. See
+  [experiments/macos/MACOS.md](experiments/macos/MACOS.md) and the "macOS" section below. The
+  ordinary `CI` job still tests the crate there with no engine linked.
+
+### macOS: two defects that only a Mac could show
+
+Both were found by running the suite on a real Mac with a real engine, not by reading.
+
+**PHP's execution timer is per-thread on Linux and process-wide on macOS.** `ZEND_MAX_EXECUTION_TIMERS`
+does not exist on Darwin — `zend_max_execution_timer.c` uses `SYS_gettid` and `CLOCK_BOOTTIME` — so
+`zend_set_timeout()` falls back to `setitimer`, which is one timer for the whole process. Two failures
+follow:
+
+- a request's deadline is cancelled by any *other* request finishing (`main.c`'s `OnUpdateTimeout`,
+  the `max_execution_time` handler, calls `zend_unset_timeout()`, as does `php_request_shutdown()`);
+- the signal can be delivered to a thread that never asked for a deadline, so an innocent request
+  returns 500 carrying a neighbour's "Maximum execution time" fatal.
+
+Measured: `tests/engine.rs` hung for seventeen minutes at 99.8% CPU on this script —
+
+```php
+<?php
+while (true) { }
+```
+
+— under a one-second deadline. It passed when run alone, because the cancellation needs a neighbour.
+The 99.8% is the tell: the loop was *spinning*, so no signal had ever arrived, which rules out a
+deadlock.
+
+The shim therefore never arms PHP's timer. `VPHP_INI_DEFAULTS` seeds `max_execution_time=0`, the
+per-request INI write uses `0` as well (writing the request's own value would publish it to the whole
+shared INI table), `vphp_disarm_php_timer()` clears whatever a host's `php.ini` armed, and one monitor
+thread raises the deadline as PHP's own interrupt on the owning thread — storing into that thread's
+executor globals, which is what PHP's Windows `tq_timer_cb` does. The fatal message, the bailout and
+`PG(last_error_message)` are unchanged, because the interrupt still reaches `zend_timeout()` in
+`Zend/zend_execute_API.c`.
+
+Two tests in `tests/engine.rs` pin it, and both were sabotage-verified by restoring
+`zend_set_timeout()`: `a_deadline_fires_while_other_requests_are_running` and
+`a_timeout_is_delivered_only_to_the_request_that_armed_it`.
+
+**`-Wl,--export-dynamic` does not exist on Darwin**, and `ld64` rejects it outright
+(`ld: unknown option`). The Darwin spelling is `-export_dynamic`; `crates/volucer-php-ffi/build.rs` now
+emits the right one per platform. The same file's system-library list is also wrong for macOS: against
+a *shared* engine none of `-lssl -lcrypto -lonig` is needed, because the engine's own load commands
+name those libraries — measured by linking a probe with `-lphp` alone and reading `otool -L`. Adding
+them failed with `ld: library not found for -lssl`, since MacPorts' copies are outside ld64's search
+path.
 
 The module's own suite in `crates/volucer-php-module/tests/abi.rs` is 14 cases that go through a real
 `dlopen`, because the contract under test *is* the C ABI:

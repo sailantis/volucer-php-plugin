@@ -53,7 +53,9 @@ set -euo pipefail
 SRC=${1:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
 DEST=${2:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
 MODE=${3:-static}
-JOBS=${JOBS:-$(nproc)}
+
+# `nproc` is GNU coreutils; macOS has `sysctl -n hw.ncpu` and nothing else.
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 
 case "$MODE" in
     static|shared) ;;
@@ -70,26 +72,66 @@ echo "==> mode    $MODE"
 echo "==> jobs    $JOBS"
 
 echo "==> checking build dependencies"
-missing=()
-for pkg in libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev libssl-dev \
-           libcurl4-openssl-dev pkg-config gcc g++ make; do
-    if ! dpkg -s "$pkg" >/dev/null 2>&1 && ! command -v "$pkg" >/dev/null 2>&1; then
-        missing+=("$pkg")
+if [ "$(uname -s)" = "Darwin" ]; then
+    # macOS has no `dpkg` and does not ship oniguruma, openssl headers, or a `.pc` file for
+    # sqlite3 — so the check is for the *files configure will look for*, not for package names.
+    # MacPorts is the assumed provider (this host has no Homebrew); `/opt/local` is not on a
+    # non-login PATH, which is why it is prepended here rather than assumed.
+    #
+    # **This line is load-bearing.** `ssh` runs a non-login shell, so a machine with MacPorts
+    # installed reports `command -v port` as nothing. Measured: without it this script says
+    # "missing pkg-config (install the Command Line Tools)" on a host that has pkg-config.
+    PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+    export PATH
+    missing=()
+    for f in /opt/local/include/oniguruma.h \
+             /opt/local/lib/libonig.dylib \
+             /opt/local/libexec/openssl3/include/openssl/ssl.h \
+             /opt/local/lib/pkgconfig/sqlite3.pc \
+             /opt/local/libexec/openssl3/lib/pkgconfig/openssl.pc \
+             /opt/local/bin/pkg-config; do
+        [ -e "$f" ] || missing+=("$f")
+    done
+    command -v xml2-config >/dev/null || missing+=("libxml2 (xml2-config)")
+    if [ ${#missing[@]} -gt 0 ]; then
+        printf 'missing: %s\n' "${missing[@]}"
+        echo "install with: sudo /opt/local/bin/port install pkgconfig oniguruma6 openssl3 sqlite3"
+        exit 1
     fi
-done
-if [ ${#missing[@]} -gt 0 ]; then
-    echo "missing: ${missing[*]}"
-    echo "install with: sudo apt-get install -y ${missing[*]}"
-    exit 1
+    # macOS ships no `.pc` files of its own, and `openssl3` keeps its under `libexec`.
+    export PKG_CONFIG_PATH="/opt/local/libexec/openssl3/lib/pkgconfig:/opt/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    for cmd in cc make pkg-config; do
+        command -v "$cmd" >/dev/null || { echo "missing $cmd (install the Command Line Tools)"; exit 1; }
+    done
+else
+    missing=()
+    for pkg in libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev libssl-dev \
+               libcurl4-openssl-dev pkg-config gcc g++ make; do
+        if ! dpkg -s "$pkg" >/dev/null 2>&1 && ! command -v "$pkg" >/dev/null 2>&1; then
+            missing+=("$pkg")
+        fi
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "missing: ${missing[*]}"
+        echo "install with: sudo apt-get install -y ${missing[*]}"
+        exit 1
+    fi
+    for cmd in gcc g++ make pkg-config; do
+        command -v "$cmd" >/dev/null || { echo "missing $cmd"; exit 1; }
+    done
 fi
-for cmd in gcc g++ make pkg-config; do
-    command -v "$cmd" >/dev/null || { echo "missing $cmd"; exit 1; }
-done
 
 # `--disable-all` keeps the engine small and the build short; everything the host
 # needs to serve a request is enabled explicitly.
 cd "$SRC"
 echo "==> configuring (ZTS, $MODE embed)"
+# The OpenSSL prefix is platform-specific: Debian installs headers and `.pc` files under one
+# prefix, while MacPorts 3.x keeps openssl3's in `libexec/openssl3`. Passing the right one is
+# what lets `--with-openssl` find its headers without a global CFLAGS.
+OPENSSL_PREFIX=
+if [ "$(uname -s)" = "Darwin" ]; then
+    OPENSSL_PREFIX="=/opt/local/libexec/openssl3"
+fi
 ./configure \
     --enable-embed="$MODE" \
     --enable-zts \
@@ -106,7 +148,7 @@ echo "==> configuring (ZTS, $MODE embed)"
     --enable-pdo \
     --with-pdo-sqlite \
     --enable-opcache \
-    --with-openssl \
+    --with-openssl${OPENSSL_PREFIX} \
     --with-zlib \
     > "$DEST.configure.log" 2>&1 || { echo "configure failed:"; tail -30 "$DEST.configure.log"; exit 1; }
 
@@ -161,41 +203,97 @@ fi
 # engine it was ever pointed at -- the two SDKs on this machine were built before the assertion existed,
 # which is the only reason they exist.
 #
-# Capturing the table once removes the pipe entirely, and is also what keeps `-D` from being dropped:
-# the dynamic table is what `dlsym` sees, the full table is what a static archive has.
+# Capturing the table once removes the pipe entirely, and is also what keeps the dynamic table from being
+# dropped: the dynamic table is what `dlsym` sees, the full table is what a static archive has.
+#
+# **Three separate Darwin differences, and each one turns a check into a false negative rather than an
+# error.** Measured on an Intel Mac with the 8.5.13 engine:
+#
+#   1. `nm -D` rejects Mach-O: "File format has no dynamic symbol table". GNU's `-D` means "dynamic
+#      symbol table"; Darwin's `nm` has no such flag and `-g` is the equivalent (external symbols).
+#   2. Mach-O prefixes every C symbol with an underscore, so a pattern anchored at ` php_embed_init$`
+#      cannot match `_php_embed_init`.
+#   3. There is no `readelf`, so the SONAME check silently took its "no SONAME" warning branch.
+#
+# So the tool and the prefix are chosen once, here, and the checks below are written against the
+# *table* rather than against one platform's tool.
+case "$(uname -s)" in
+    Darwin)
+        # Darwin's `-g` lists external symbols; the underscore is part of the name.
+        SYMBOL_PREFIX="_"
+        nm_external() { nm -g "$1" 2>/dev/null; }
+        # Mach-O's install_name is the SONAME equivalent, printed by `otool -D`.
+        soname_of() { otool -D "$1" 2>/dev/null | sed -n '2p'; }
+        ;;
+    *)
+        SYMBOL_PREFIX=""
+        dynamic_symbols_all() { nm -D --defined-only "$1" 2>/dev/null; }
+        nm_external() { nm --defined-only "$1" 2>/dev/null; }
+        soname_of() {
+            readelf -d "$1" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p'
+        }
+        ;;
+esac
+
 DYNAMIC_SYMBOLS=
 FULL_SYMBOLS=
 dynamic_symbols() {
     if [ -z "$DYNAMIC_SYMBOLS" ]; then
-        DYNAMIC_SYMBOLS=$(nm -D --defined-only "$ENGINE" 2>/dev/null)
+        if [ "$(uname -s)" = "Darwin" ]; then
+            DYNAMIC_SYMBOLS=$(nm_external "$ENGINE")
+        else
+            DYNAMIC_SYMBOLS=$(dynamic_symbols_all "$ENGINE")
+        fi
     fi
     printf '%s\n' "$DYNAMIC_SYMBOLS"
 }
 full_symbols() {
     if [ -z "$FULL_SYMBOLS" ]; then
-        FULL_SYMBOLS=$(nm --defined-only "$ENGINE" 2>/dev/null)
+        FULL_SYMBOLS=$(nm_external "$ENGINE")
     fi
     printf '%s\n' "$FULL_SYMBOLS"
 }
 
-for symbol in php_embed_init php_embed_shutdown; do
-    # The dynamic table for a shared engine (that is what the loader resolves), the full one otherwise.
-    # The capture is into a variable rather than a condition on a pipeline, because a condition would read
-    # `grep -q` again: `|| true` covers "no match", and reading the whole table means nothing upstream can
-    # be killed early.
+# A symbol's presence is asked as "is this exact name in the table", with the platform's prefix
+# accounted for in one place. `match` is a capture, never a pipeline condition: `|| true` covers "no
+# match", and reading the whole table means nothing upstream can be killed early.
+#
+# `has_symbol_ci` is the case-tolerant form, for a thread-local: nm reports one with a lower-case
+# type letter and no address of its own, and matching on case would miss the `B`/`D` that proves it.
+has_symbol() {
+    local name="$1"
+    local table
     if [ "$MODE" = "shared" ]; then
-        match=$(dynamic_symbols | grep -E " $symbol\$" || true)
+        table=$(dynamic_symbols)
     else
-        match=$(full_symbols | grep -E " $symbol\$" || true)
+        table=$(full_symbols)
     fi
-    if [ -z "$match" ]; then
-        echo "missing embed symbol $symbol in $ENGINE"
+    printf '%s\n' "$table" | grep -E " ${SYMBOL_PREFIX}${name}\$" || true
+}
+
+has_symbol_ci() {
+    local name="$1"
+    local table
+    if [ "$MODE" = "shared" ]; then
+        table=$(dynamic_symbols)
+    else
+        table=$(full_symbols)
+    fi
+    printf '%s\n' "$table" | grep -iE " ${SYMBOL_PREFIX}${name}\$" || true
+}
+
+for symbol in php_embed_init php_embed_shutdown; do
+    if [ -z "$(has_symbol "$symbol")" ]; then
+        echo "missing embed symbol ${SYMBOL_PREFIX}${symbol} in $ENGINE"
+        # Name the platform's tool in the message: "nm -D found nothing" and "nm -g found nothing" send
+        # a reader to different places, and the first is a tool that does not support the file.
+        echo "  (searched the $( [ "$MODE" = shared ] && echo dynamic || echo full ) symbol table with: $( [ "$(uname -s)" = Darwin ] && echo 'nm -g' || echo nm ))"
         exit 1
     fi
 done
 
 if [ "$MODE" = "shared" ]; then
-    if [ -z "$(dynamic_symbols | grep -E ' tsrm_get_ls_cache$' || true)" ]; then
+    if [ -z "$(has_symbol tsrm_get_ls_cache)" ]; then
         echo "warning: $ENGINE does not export tsrm_get_ls_cache; is this really shared?"
     fi
     # What the module needs, checked here so a broken SDK fails at build time
@@ -205,17 +303,20 @@ if [ "$MODE" = "shared" ]; then
     # Captured rather than piped for the same reason as the symbol checks above: this reads a few dozen
     # lines today, but the pattern is only safe while the producer's output fits one pipe buffer, and a
     # future `readelf` flag that prints more would turn it into the same silent false negative.
-    dynamic_section=$(readelf -d "$ENGINE" 2>/dev/null || true)
-    case "$dynamic_section" in
-        *SONAME*) ;;
-        *) echo "warning: $ENGINE has no SONAME; the module's NEEDED entry would name a path" ;;
+    soname=$(soname_of "$ENGINE")
+    case "$soname" in
+        '') case "$(uname -s)" in
+                Darwin) echo "warning: $ENGINE has no install_name; the module's @loader_path rpath cannot find it" ;;
+                *) echo "warning: $ENGINE has no SONAME; the module's NEEDED entry would name a path" ;;
+            esac ;;
+        *) ;;
     esac
 else
     # A static archive must define the TSRM cache itself, which is exactly what
     # makes ZEND_ENABLE_STATIC_TSRMLS_CACHE correct for this linkage. It is a
     # thread-local variable, so nm reports it with a lower-case letter and no
     # address of its own; matching on case here would miss the B that proves it.
-    if [ -z "$(full_symbols | grep -E ' [BbDd] _tsrm_ls_cache$' || true)" ]; then
+    if [ -z "$(has_symbol_ci _tsrm_ls_cache)" ]; then
         echo "warning: $ENGINE does not define _tsrm_ls_cache; the static-cache define would be wrong"
     fi
 fi

@@ -224,6 +224,299 @@ static void vphp_lock_engine(void)   { pthread_mutex_lock(&g_engine_lock); }
 static void vphp_unlock_engine(void) { pthread_mutex_unlock(&g_engine_lock); }
 #endif
 
+/* ---------------------------------------------------------- request timeouts
+ *
+ * # Why a deadline is not simply `zend_set_timeout()`
+ *
+ * On Linux, PHP 8.5 arms a *per-thread* POSIX timer (`ZEND_MAX_EXECUTION_TIMERS`,
+ * `timer_create` with `SIGEV_THREAD_ID`), so a deadline armed on one worker says
+ * nothing about another. On macOS that implementation does not exist — its
+ * `zend_max_execution_timer.c` uses `SYS_gettid` and `CLOCK_BOOTTIME`, and
+ * `configure` leaves the macro undefined, so the SDK's `main/php_config.h` says
+ * `#undef ZEND_MAX_EXECUTION_TIMERS`. PHP therefore falls back to `setitimer`, and
+ * **`setitimer` is process-wide**: there is one `ITIMER_*` per process, not one per
+ * thread.
+ *
+ * Two defects follow, both measured on an Intel Mac with the 8.5.13 engine by
+ * running `tests/engine.rs`:
+ *
+ *   1. **A deadline is silently cancelled by any other request.** `main.c`'s
+ *      `OnUpdateTimeout` — the `max_execution_time` INI handler — calls
+ *      `zend_unset_timeout()` and re-arms with the value *it* was given, and
+ *      `php_request_shutdown()` disarms again. So a request with no deadline
+ *      finishing beside one with a deadline removes it. The symptom is a hang:
+ *      `while (true) { }` under a one-second deadline ran for seventeen minutes at
+ *      99.8% CPU. The loop was spinning, which is how it is known that no signal
+ *      ever arrived — a *deadlocked* test would have burned no CPU.
+ *
+ *   2. **A signal can be delivered to the wrong thread.** PHP's handler bails out
+ *      of whatever is running on the thread it lands on. On Linux the timer names
+ *      its thread; on macOS the kernel picks one. Measured: two concurrent requests
+ *      produce a 500 carrying *the other test's* "Maximum execution time of 1
+ *      second exceeded", or succeed while their own request is untouched.
+ *
+ * # What is done instead
+ *
+ * PHP's own timer is never armed -- the disarm is in `vphp_disarm_php_timer()`, the
+ * `VPHP_INI_DEFAULTS` seed and the per-request INI write -- so no thread can cancel
+ * another thread's deadline. Instead each engine thread records a deadline, and one
+ * monitor thread raises PHP's own interrupt on the owning thread when it passes.
+ *
+ * Raising it by storing into another thread's executor globals is not invented
+ * here: it is what PHP's own Windows implementation does. `tq_timer_cb` in
+ * `zend_execute_API.c` receives a `zend_executor_globals *` and stores
+ * `vm_interrupt` and `timed_out` through it. The VM then raises `zend_timeout()`
+ * in the timed thread, between opcodes and on that thread's own stack, so
+ * `PG(last_error_message)` is byte-for-byte what a native timeout produces and
+ * the bailout lands inside this file's guards.
+ *
+ * The cost is one thread per process and a mutex taken only when a deadline is
+ * armed or disarmed — never on the path of a request without a deadline.
+ */
+#define VPHP_MAX_ENGINE_THREADS 256
+
+typedef struct {
+    /* The thread's executor globals, captured at attach. NULL for a free slot. */
+    zend_executor_globals *eg;
+    /* Absolute monotonic deadline in milliseconds; 0 when not armed. */
+    zend_long deadline_ms;
+} vphp_deadline_slot;
+
+/* Guarded by g_engine_lock. A fixed table bounded by VPHP_MAX_ENGINE_THREADS is
+ * enough because an engine thread is a lane, and a pool larger than that is not a
+ * deployment this shim serves. Overflow is refused at attach rather than silently
+ * dropping the deadline. */
+static vphp_deadline_slot g_deadline_slots[VPHP_MAX_ENGINE_THREADS];
+ZEND_TLS int g_deadline_slot = -1;   /* this thread's slot, or -1 */
+static int g_monitor_running;
+static int g_monitor_started;
+
+/* Monotonic milliseconds. `CLOCK_MONOTONIC` is in the id space `clock_gettime`
+ * accepts on Darwin as well as on Linux. */
+static zend_long vphp_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (zend_long)ts.tv_sec * 1000 + (zend_long)(ts.tv_nsec / 1000000);
+}
+
+#if defined(_WIN32)
+static CONDITION_VARIABLE g_deadline_cv = CONDITION_VARIABLE_INIT;
+
+/* Sleep until `wake_at` or until any deadline is published. Caller holds nothing. */
+static void vphp_deadline_wait(zend_long wake_at) {
+    vphp_lock_engine();
+    zend_long now = vphp_now_ms();
+    DWORD millis = wake_at > now ? (DWORD)(wake_at - now) : 0;
+    SleepConditionVariableSRW(&g_deadline_cv, &g_engine_lock, millis, 0);
+    vphp_unlock_engine();
+}
+#else
+#include <errno.h>
+static pthread_cond_t g_deadline_cv = PTHREAD_COND_INITIALIZER;
+
+/* Sleep until `wake_at` or until any deadline is published. A spurious wakeup costs
+ * one extra pass over the table, which is why the loop condition is the clock rather
+ * than a generation counter. */
+static void vphp_deadline_wait(zend_long wake_at) {
+    for (;;) {
+        vphp_lock_engine();
+        zend_long now = vphp_now_ms();
+        if (!g_monitor_running || now >= wake_at) {
+            vphp_unlock_engine();
+            return;
+        }
+        /* Wake early if a nearer deadline appeared while we slept. */
+        zend_long wait = wake_at - now;
+        zend_long nearest = 0;
+        for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
+            zend_long d = g_deadline_slots[i].deadline_ms;
+            if (d != 0 && (nearest == 0 || d < nearest)) {
+                nearest = d;
+            }
+        }
+        if (nearest != 0 && nearest < wake_at) {
+            wait = nearest > now ? nearest - now : 0;
+        }
+        struct timespec ts;
+        ts.tv_sec = (time_t)(wait / 1000);
+        ts.tv_nsec = (long)(wait % 1000) * 1000000L;
+        pthread_cond_timedwait(&g_deadline_cv, &g_engine_lock, &ts);
+        vphp_unlock_engine();
+    }
+}
+#endif
+
+/* Wake the monitor because the table changed. */
+static void vphp_deadline_poke(void) {
+    vphp_lock_engine();
+#if defined(_WIN32)
+    WakeAllConditionVariable(&g_deadline_cv);
+#else
+    pthread_cond_broadcast(&g_deadline_cv);
+#endif
+    vphp_unlock_engine();
+}
+
+/* The monitor: the nearest deadline, then interrupt every thread whose deadline has
+ * passed. Repeats until nothing is armed. */
+static void vphp_deadline_scan(void) {
+    vphp_lock_engine();
+    zend_long now = vphp_now_ms();
+    zend_long nearest = 0;
+    int fired = 0;
+    for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
+        zend_long d = g_deadline_slots[i].deadline_ms;
+        if (d == 0) {
+            continue;
+        }
+        if (now >= d) {
+            /* Store into *that* thread's globals, exactly as tq_timer_cb does on
+             * Windows. Its own VM turns this into zend_timeout() on its next
+             * opcode boundary. */
+            zend_executor_globals *eg = g_deadline_slots[i].eg;
+            if (eg != NULL) {
+                zend_atomic_bool_store_ex(&eg->vm_interrupt, true);
+                zend_atomic_bool_store_ex(&eg->timed_out, true);
+                g_deadline_slots[i].deadline_ms = 0;
+                fired++;
+            }
+        } else if (nearest == 0 || d < nearest) {
+            nearest = d;
+        }
+    }
+    vphp_unlock_engine();
+
+    if (!fired) {
+        /* Nothing was due: sleep until the nearest. A publish during the sleep wakes
+         * this because vphp_deadline_poke broadcasts. */
+        vphp_deadline_wait(nearest != 0 ? nearest : vphp_now_ms() + 1000);
+    }
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI vphp_deadline_monitor(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        vphp_deadline_scan();
+    }
+    return 0;
+}
+static void vphp_start_monitor(void) {
+    HANDLE thread = CreateThread(NULL, 0, vphp_deadline_monitor, NULL, 0, NULL);
+    if (thread != NULL) {
+        CloseHandle(thread);
+        g_monitor_running = 1;
+    }
+}
+#else
+static void *vphp_deadline_monitor(void *arg) {
+    (void)arg;
+    for (;;) {
+        vphp_deadline_scan();
+    }
+    return NULL;
+}
+static void vphp_start_monitor(void) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    /* Detached, and not joined at shutdown: the monitor ends with the process. A join
+     * would need a stop flag and an ordering with engine_stop that buys nothing -- the
+     * engine cannot outlive the process that hosts it. */
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread, &attr, vphp_deadline_monitor, NULL) == 0) {
+        g_monitor_running = 1;
+    }
+    pthread_attr_destroy(&attr);
+}
+#endif
+
+/* Take this thread's slot. Called from vphp_thread_attach(), after ts_resource() so
+ * that the globals pointer is this thread's own copy. Returns 0 on success. */
+static int vphp_deadline_register(void) {
+    /* `ZEND_MODULE_GLOBALS_BULK(executor)` is how PHP's own Windows timer callback
+     * obtains another thread's executor globals (main/zend_execute_API.c, tq_timer_cb).
+     * `&EG()` cannot be used: EG is a function-like macro that needs a member name. */
+    zend_executor_globals *eg = ZEND_MODULE_GLOBALS_BULK(executor);
+    if (eg == NULL) {
+        return -1;
+    }
+    vphp_lock_engine();
+    if (!g_monitor_started) {
+        g_monitor_started = 1;
+        vphp_start_monitor();
+    }
+    if (!g_monitor_running) {
+        vphp_unlock_engine();
+        return -1;
+    }
+    int slot = -1;
+    for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
+        if (g_deadline_slots[i].eg == NULL) {
+            g_deadline_slots[i].eg = eg;
+            g_deadline_slots[i].deadline_ms = 0;
+            slot = i;
+            break;
+        }
+    }
+    vphp_unlock_engine();
+    g_deadline_slot = slot;
+    return slot < 0 ? -1 : 0;
+}
+
+/* Give the slot back. Called from vphp_thread_detach(), and it must disarm first:
+ * a stale pointer to a detached thread's globals would be written after TSRM freed
+ * them. */
+static void vphp_deadline_unregister(void) {
+    if (g_deadline_slot < 0) {
+        return;
+    }
+    vphp_lock_engine();
+    g_deadline_slots[g_deadline_slot].eg = NULL;
+    g_deadline_slots[g_deadline_slot].deadline_ms = 0;
+    vphp_unlock_engine();
+    g_deadline_slot = -1;
+}
+
+/* Neutralise PHP's own execution timer on this thread.
+ *
+ * Every path that leaves this shim must have PHP's process-wide timer disarmed, because the
+ * deadline is enforced by the monitor instead (see the request-timeouts note). `zend_unset_timeout()`
+ * is safe to call when nothing is armed -- it checks `EG(timeout_seconds)` and returns.
+ *
+ * Why this is needed at all: `php_request_startup()` and `php_execute_script()` both arm the timer
+ * from `INI_INT("max_execution_time")`. Seeding the directive with 0 makes those arms zero-length,
+ * but a host's own `php.ini` may carry a non-zero value, and the INI handler re-arms on any
+ * modification. So the shim disarms rather than merely not arming. */
+static void vphp_disarm_php_timer(void) {
+    zend_try {
+        zend_unset_timeout();
+    } zend_end_try();
+    EG(timeout_seconds) = 0;
+}
+
+/* Arm, re-arm, or (seconds == 0) disarm this thread's deadline.
+ *
+ * Replaces every zend_set_timeout()/zend_unset_timeout() on a request path: PHP's own
+ * timers are process-wide here, and its INI handler would otherwise disarm this
+ * thread's deadline from another one. */
+static void vphp_arm_deadline(zend_long seconds) {
+    if (g_deadline_slot < 0) {
+        return;
+    }
+    vphp_lock_engine();
+    g_deadline_slots[g_deadline_slot].deadline_ms =
+        seconds > 0 ? vphp_now_ms() + seconds * 1000 : 0;
+    vphp_unlock_engine();
+    if (seconds > 0) {
+        vphp_deadline_poke();
+    }
+}
+
+
+
 static void set_last_error(const char *what) {
     snprintf(g_last_error, sizeof(g_last_error), "%s", what ? what : "unknown");
 }
@@ -259,7 +552,25 @@ static void set_last_error(const char *what) {
 static const char *const VPHP_INI_DEFAULTS =
     "log_errors=1\n"
     "display_startup_errors=0\n"
-    "html_errors=0\n";
+    "html_errors=0\n"
+    /* **PHP's own execution timer must never be armed, so this starts at 0.**
+     *
+     * `vphp_request_begin` writes `max_execution_time` per request to publish the request's
+     * deadline, and PHP's INI handler for that directive (`OnUpdateTimeout` in `main/main.c`)
+     * calls `zend_set_timeout()` as a side effect. On Linux that is a per-thread POSIX timer and
+     * harmless; on macOS there is no per-thread timer, so it becomes `setitimer`, which is
+     * process-wide. Seeding 0 here does not stop the write -- it makes the write's side effect
+     * arm *zero seconds*, which `zend_set_timeout_ex` treats as "no timer". The deadline itself
+     * is enforced by the monitor thread, per thread. See the request-timeouts note.
+     *
+     * **Consequence, stated rather than discovered: a host's `max_execution_time` in its own
+     * php.ini no longer limits anything.** A deadline is a property of a *request* (the
+     * `Request::timeout` field), not of the engine, because a shared directive cannot describe
+     * concurrent requests -- on macOS the last writer would set everybody's deadline. So the
+     * directive is deliberately inert and the request field is the only way to set a budget.
+     * This default is first, so a host that writes its own line still overrides it, and the shim
+     * disarms whatever that armed; the observable effect is the same either way. */
+    "max_execution_time=0\n";
 
 /* Filled at the end of a successful start; see its definition. Declared here
  * because `engine_start_locked` is above it in the file. */
@@ -1115,6 +1426,14 @@ VPHP_API int vphp_thread_attach(void) {
      * ts_resource() again is harmless but redundant. */
     if (g_engine_thread) {
         g_attached = 1;
+        /* The engine thread serves no request, but it needs a slot anyway so that a
+         * deadline armed on it is never mistaken for another thread's, and so the
+         * monitor's table has an entry to clear at shutdown. */
+        if (vphp_deadline_register() != 0) {
+            set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
+            g_attached = 0;
+            return VPHP_STARTUP_FAILED;
+        }
         return VPHP_OK;
     }
 #ifdef ZTS
@@ -1122,6 +1441,11 @@ VPHP_API int vphp_thread_attach(void) {
      * This is the call that gives the thread its own EG()/PG()/SG() copies. */
     ts_resource(0);
 #endif
+    /* Only after ts_resource(): the slot stores &EG(), which is this thread's copy. */
+    if (vphp_deadline_register() != 0) {
+        set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
+        return VPHP_STARTUP_FAILED;
+    }
     g_attached = 1;
     return VPHP_OK;
 }
@@ -1134,6 +1458,11 @@ VPHP_API void vphp_thread_detach(void) {
         zend_try { php_request_shutdown(NULL); } zend_catch { } zend_end_try();
         g_request_active = 0;
     }
+
+    /* Before anything else: the monitor holds &EG() for this thread, and touching it
+     * after TSRM frees the globals is a write into freed memory. Disarming is also what
+     * stops a deadline from firing into a thread that no longer exists. */
+    vphp_deadline_unregister();
 
     /* The engine thread keeps its globals until vphp_engine_stop(). Freeing
      * them here would leave php_module_shutdown() running MSHUTDOWN handlers
@@ -1279,32 +1608,39 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
     SG(headers_sent) = 0;
     SG(request_info).no_headers = 0;
 
-    /* Arm this thread's execution timer. Under ZEND_MAX_EXECUTION_TIMERS -- which this SDK has --
-     * zend_set_timeout() uses a per-thread POSIX timer whose signal is delivered only to the owning
-     * thread, so it is safe on a thread pool. A value of 0 disarms, matching PHP's own "no limit".
-     *
-     * The INI write below is NOT per-thread. zend_alter_ini_entry_chars() mutates the engine's
-     * shared ini_directives hash; the modification *stack* is thread-local but the entry it edits
-     * is process-global, so two threads doing it at once corrupt the hash. That was measured as a
-     * SIGSEGV with four concurrent requests. The mutex serialises only this write -- a few hundred
-     * nanoseconds, and only for requests that actually carry a deadline -- so it costs nothing on
-     * the hot path that does not. */
+    /* Arm this thread's deadline, and make sure PHP's own timer is not. See the
+     * request-timeouts note above the monitor: PHP's zend_set_timeout() is per-thread on
+     * Linux but process-wide on macOS, where it is setitimer, so a neighbouring request
+     * finishing would cancel this one's deadline. The INI write below is NOT per-thread
+     * either: zend_alter_ini_entry_chars() mutates the engine's shared ini_directives
+     * hash, and two threads doing it at once corrupt it -- measured as a SIGSEGV with
+     * four concurrent requests. The mutex serialises only this write, and only for
+     * requests that carry a deadline. */
     if (info->timeout_seconds > 0) {
-        char buf[32];
-        int n = snprintf(buf, sizeof(buf), "%ld", info->timeout_seconds);
-        if (n > 0 && (size_t)n < sizeof(buf)) {
-            vphp_lock_ini();
-            zend_try {
-                zend_string *key = zend_string_init(ZEND_STRL("max_execution_time"), 0);
-                zend_alter_ini_entry_chars(key, buf, (size_t)n,
-                                           ZEND_INI_USER, ZEND_INI_STAGE_RUNTIME);
-                zend_string_release(key);
-            } zend_end_try();
-            vphp_unlock_ini();
-        }
+        vphp_lock_ini();
         zend_try {
-            zend_set_timeout(info->timeout_seconds, 1);
+            /* **`max_execution_time=0`, deliberately, and the request's real deadline is what
+             * the monitor arms.** The value written here reaches the *shared* INI table, so
+             * writing the request's own timeout would publish it to every thread — and
+             * `OnUpdateTimeout` would arm PHP's timer from it. On macOS that timer is
+             * `setitimer`, one per process, so the last request to write would decide
+             * everybody's deadline. Writing 0 keeps the directive inert; nothing reads it,
+             * because `vphp_disarm_php_timer()` clears it before the script runs anyway. */
+            zend_string *key = zend_string_init(ZEND_STRL("max_execution_time"), 0);
+            zend_alter_ini_entry_chars(key, "0", 1,
+                                       ZEND_INI_USER, ZEND_INI_STAGE_RUNTIME);
+            zend_string_release(key);
         } zend_end_try();
+        vphp_unlock_ini();
+        /* The INI write above arms a zero-length timer through `OnUpdateTimeout`, and a host
+         * whose own ini said something else would have armed a real one. Clear it, then arm
+         * the deadline the monitor enforces. */
+        vphp_disarm_php_timer();
+        vphp_arm_deadline(info->timeout_seconds);
+    } else {
+        /* No deadline: this thread must have PHP's timer off, or a neighbour's arming would
+         * arrive here. */
+        vphp_disarm_php_timer();
     }
 
     return VPHP_OK;
@@ -1348,6 +1684,8 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
  * Returns a vphp_outcome value.
  */
 static int run_script(const char *filename) {
+    /* After php_request_startup() and before the script: see vphp_disarm_php_timer. */
+    vphp_disarm_php_timer();
     /* php_execute_script() chdirs to the primary script's directory and
      * restores the old one afterwards. Relative includes resolve against the
      * including script's own directory first, so this only matters for a bare
@@ -1554,6 +1892,11 @@ VPHP_API int vphp_request_finish(void) {
     if (!g_request_active) {
         return 0;
     }
+    /* Disarm before the request comes down: the deadline belongs to this request, and
+     * php_request_shutdown() runs userland shutdown functions that could otherwise
+     * consume what is left of it and turn a finished request into a timeout. */
+    vphp_arm_deadline(0);
+    EG(timeout_seconds) = 0;
     /* php_request_shutdown() guards each of its phases with its own zend_try,
      * but a bailout that escaped them with no outer jump buffer would reach
      * zend_bailout()'s "no bailout address" path and kill the process. */
@@ -2141,12 +2484,10 @@ static void worker_reset_iteration(void) {
         zend_clear_exception();
     }
 
-    /* The execution timer must not be armed while this thread is idle: an
+    /* The deadline must not be armed while this thread is idle: an
      * unbounded wait in take_request would trip it and kill a healthy lane.
      * take_request re-arms it per request. */
-    zend_try {
-        zend_unset_timeout();
-    } zend_end_try();
+    vphp_arm_deadline(0);
     EG(timeout_seconds) = 0;
 
     g_worker_in_flight = 0;
@@ -2228,12 +2569,11 @@ static PHP_FUNCTION(volucer_worker_take_request) {
     SG(sapi_headers).http_response_code = 200;
     SG(headers_sent) = 0;
 
-    /* Arm the timer for THIS request only. A request with no deadline leaves it
-     * disarmed, matching max_execution_time=0. */
+    /* Arm this thread's deadline for THIS request only. A request with no deadline
+     * leaves it disarmed, matching max_execution_time=0. See the request-timeouts note
+     * above the monitor for why this is not zend_set_timeout(). */
     if (g_worker_timeout_seconds > 0) {
-        zend_try {
-            zend_set_timeout(g_worker_timeout_seconds, 1);
-        } zend_end_try();
+        vphp_arm_deadline(g_worker_timeout_seconds);
     }
 
     object_init_ex(return_value, vphp_envelope_ce);
@@ -2625,7 +2965,7 @@ VPHP_API int vphp_worker_run(const char *entrypoint, const vphp_worker_ops *ops)
     /* The boot section is not a request and must not be time-limited: a framework
      * bootstrap can legitimately take seconds. take_request() arms a fresh limit
      * per real request instead. */
-    zend_try { zend_unset_timeout(); } zend_end_try();
+    vphp_arm_deadline(0);
     EG(timeout_seconds) = 0;
 
     /* A request startup normally resets these; the resident one has to, once, so

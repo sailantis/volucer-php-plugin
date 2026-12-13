@@ -176,8 +176,13 @@ pub enum Outcome {
     /// A bailout unwound the script: out of memory, a resource limit, OPcache, or an extension
     /// calling `zend_bailout()`. The body is truncated and the status is 500.
     Bailout,
-    /// `max_execution_time` fired. The status is 500, but the body is a legitimate error page rather
-    /// than a truncated one.
+    /// The request's deadline fired. The status is 500, but the body is a legitimate error page
+    /// rather than a truncated one.
+    ///
+    /// The deadline comes from [`Request::timeout`], not from `max_execution_time` in a `php.ini` —
+    /// see that field for why a shared directive cannot express it. The fatal PHP reports is
+    /// nonetheless the ordinary `Maximum execution time of N seconds exceeded`, because the shim
+    /// raises PHP's own interrupt rather than unwinding the script from outside.
     Timeout,
 }
 
@@ -1728,6 +1733,13 @@ pub struct Request<'a> {
     /// `$_SERVER` entries, as `(name, value)` pairs.
     pub server: Vec<(&'a str, &'a str)>,
     /// Wall-clock budget for the script. `None` means no limit.
+    ///
+    /// **This is the only way to set a budget, by design.** The engine's `max_execution_time`
+    /// directive is inert here: on macOS PHP implements it with `setitimer`, which is process-wide,
+    /// so a shared value cannot describe concurrent requests — the last request to write it would
+    /// decide every lane's deadline. The shim therefore enforces the deadline per thread from this
+    /// field, and a `php.ini` line alone does not limit anything. See the shim's
+    /// `vphp_request_begin` and the request-timeouts note beside it.
     pub timeout: Option<u64>,
 }
 
