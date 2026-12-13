@@ -605,10 +605,16 @@ opts out for a job that builds the artifact itself.
 
 `.github/workflows/php-engine.yml` is the other half: it links a real engine and sets
 `VOLUCER_REQUIRE_PHP=1`, which turns any skip into a failure via `require_engine_or_skip` — so
-`0 passed; 15 failed` replaces the misleading `15 passed` when the engine is missing. It runs on a
-self-hosted Linux runner (label `php`, source tree under `PHP_SRC_ROOT`) and **only on `push` to `main`
-and manual dispatch**: this repository is public, and a self-hosted runner reachable from a fork pull
-request would run untrusted code.
+`0 passed; 15 failed` replaces the misleading `15 passed` when the engine is missing.
+
+It runs on a self-hosted Linux runner labelled `php`, **only on `push` to `main` and manual dispatch**:
+this repository is public, and a self-hosted runner reachable from a fork pull request would run
+untrusted code. Preparing a runner is three things — a Rust toolchain, the `-dev` packages
+`scripts/build-php-sdk.sh` checks for, and a shared ZTS embed SDK at `PHP_SDK_DIR/<version>` (built
+once from a source tree under `PHP_SRC_ROOT`, or passed in already built). The job exports
+`LD_LIBRARY_PATH` to the SDK's `lib`: the host binary links the engine as a shared object with no
+rpath for it, so without that the suites die with `error while loading shared libraries: libphp.so`
+— exit 127, which reads like a missing test rather than a missing search path.
 
 Two limits are worth stating rather than discovering:
 
