@@ -678,6 +678,24 @@ because a developer's machine always has one. The child now guards on `LINKED` t
 engine suite does, and prints its skip on **stdout** — the parent inspects stdout, and a skip on
 stderr is invisible to it.
 
+### The recovery model is exercised, both halves
+
+Recovery here is **process-level**: a fault in a native extension takes the process down and a
+supervisor starts a new one. That is two claims, and neither was checked before `tests/restart.rs`:
+
+- **An engine can be stopped and started again in one process.** `vm_stop` is documented as safe to
+  call twice and a module as startable again; nothing ever started one twice. Covered by a child that
+  runs two complete lifecycles and serves a request in each.
+- **The next process is healthy after one died of a fault.** The crash suite proves the fault kills
+  the process; this proves a *fresh* process starts, serves and stops cleanly afterwards — which is
+  what rules out state that would outlive a process and make recovery fail for a reason unrelated to
+  PHP.
+
+The second case asserts the child died of `0xC0000005` specifically, not merely "unsuccessfully":
+the child exits 3 if the fault ever returns, and a bare `!success()` would accept that and then be
+proving the opposite of what it claims. Verified by sabotage — making the second start a no-op fails
+the restart case, and the failure names the reason rather than reporting a bare ABI code.
+
 ### Why CI runs the engine twice, and one run is different
 
 The suites above skip when there is no PHP engine, so that a contributor with nothing installed gets a
