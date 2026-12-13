@@ -527,15 +527,27 @@ PHP_SDK_PATH=~/php-sdk-8.5.13 cargo run -p volucer-php-module --example direct_l
 ```
 
 The `direct_load` example is the Phase 0 exit criterion: it `dlopen`s the module, checks the ABI,
-starts one engine, attaches, runs a GET **and loads a real extension through `dl()`** — all with no
-socket anywhere. It exits non-zero when the module has no engine, so a stub build cannot report
-success.
+starts one engine, attaches, runs a GET and a POST **and loads a real extension through `dl()`** — all
+with no socket anywhere. It exits non-zero when the module has no engine, so a stub build cannot
+report success.
 
-> **Open on Windows: a request carrying a content type aborts the process.** A POST reaches
-> `sapi_read_post_data()`, which searches `SG(known_post_content_types)`; in this SDK that hash answers a
-> lookup wrongly and the search faults. A GET through the same path is fine. See the note in
-> `vphp_request_begin()` — this is the same corrupted `nTableMask` that used to abort shutdown, and it is
-> not understood yet.
+### One bug that looked like two, and was neither
+
+Any request carrying a content type used to abort the process on Windows, and `vm_stop` aborted at
+exit. Both were the same single mistake, and both are fixed:
+
+`zend_first_try` around `php_module_startup()` sets `EG(bailout)`, and until `zend_startup()` runs
+*inside* that call, `executor_globals_offset` is still 0. `EG()` therefore resolved into whichever
+globals struct owns TSRM's fast storage from address 0 — here the SAPI globals — and the assignment
+landed on `SG(known_post_content_types).u.flags` and `.nTableMask`, overwriting them with a stack
+pointer. Every other field of that hash stayed correct, so only the two fields that *index* it were
+wrong. The mask then sent `sapi_read_post_data()` out of range on any POST, and sent
+`zend_hash_destroy()` a garbage pointer at shutdown.
+
+The startup call now runs bare, and `sapi_shutdown()` is back in `vphp_engine_stop()`. The long note in
+`engine_start_locked()` records the mechanism and the measurements, because this one cost a whole
+investigation: the corruption only ever reached the engine-start thread, so a test suite whose requests
+ran on pooled threads passed while the identical request crashed on the thread that started the engine.
 
 
 

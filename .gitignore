@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # a scratch commit-message file, never a source file
 msg.txt
+
+# Scratch message files
+_msg.txt

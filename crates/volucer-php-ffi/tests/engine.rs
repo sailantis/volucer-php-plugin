@@ -262,6 +262,13 @@ fn request_data_reaches_php() {
         return;
     }
 
+    // Note the thread this runs on: the test harness's, not the one that started the engine.
+    //
+    // That distinction hid a real bug for a while. A startup defect used to corrupt
+    // `SG(known_post_content_types)` on the *engine-start* thread only, so a content-typed request
+    // aborted the process there while this exact request — same method, same content type, same body —
+    // passed here. `crates/volucer-php-module/tests/stop.rs` is the case that runs on the starting
+    // thread, and is where that failure is observable.
     let script = write(
         &scratch("request-data"),
         "index.php",

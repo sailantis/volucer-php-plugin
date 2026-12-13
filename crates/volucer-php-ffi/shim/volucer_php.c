@@ -700,8 +700,7 @@ static int engine_start_locked(void) {
         g_sapi_module.ini_entries = g_ini;
     }
 
-    /* The one call whose failure leaves a half-initialised engine behind, and
-     * the one place a startup bailout would otherwise escape into Rust.
+    /* The one call whose failure leaves a half-initialised engine behind.
      *
      * `additional_module` is the worker surface: its MINIT registers
      * \Volucer\Worker\Envelope and its function table holds the two namespaced
@@ -709,14 +708,55 @@ static int engine_start_locked(void) {
      * a preference — MINIT needs EG(current_module) to be set for the class
      * registration to be legal, and the function table has to be in place before
      * zend_startup() freezes GLOBAL_FUNCTION_TABLE, or no lane thread would ever
-     * see them. */
-    zend_result rc = FAILURE;
-    zend_first_try {
-        rc = php_module_startup(&g_sapi_module, &vphp_worker_module_entry);
-    } zend_catch {
-        set_last_error("a bailout occurred during PHP module startup");
-        rc = FAILURE;
-    } zend_end_try();
+     * see them.
+     *
+     * Deliberately NOT wrapped in zend_first_try / zend_try, and the reason is a
+     * measured heap-corrupting bug rather than a style choice.
+     *
+     * `zend_try` expands to `EG(bailout) = &__bailout`, and before this call the
+     * executor globals have no storage: `executor_globals_offset` is still 0,
+     * because zend_startup() -- which runs *inside* php_module_startup() -- is what
+     * calls ts_allocate_fast_id for it. With the offset 0, EG(v) resolves to
+     * `(char *)tsrm_get_ls_cache() + 0 + offsetof(executor_globals, v)`, i.e. it
+     * points into whichever globals struct happens to own TSRM's fast storage from
+     * address 0 -- here the SAPI globals, which are allocated first.
+     *
+     * The arithmetic, measured against these headers rather than assumed:
+     * `offsetof(zend_executor_globals, bailout)` is 416, and
+     * `sapi_globals_offset + offsetof(sapi_globals_struct, known_post_content_types)
+     * + 8` is `32 + 376 + 8` = 416 as well. So `EG(bailout) = &__bailout` wrote a
+     * stack pointer over `SG(known_post_content_types).u.flags` and `.nTableMask`.
+     * Nothing else in the hash was touched -- gc, arData, nTableSize, nNumUsed and
+     * pDestructor all stayed correct -- so only the two fields that index it were
+     * wrong. Two failures followed, and both were real:
+     *
+     *   - any request carrying a content type aborted the process inside
+     *     zend_hash_str_find_bucket, reached from sapi_read_post_data, because the
+     *     corrupted mask indexes arData wildly out of range;
+     *   - sapi_shutdown() aborted at exit, because its only ZTS work is
+     *     ts_free_id(sapi_globals_id), whose destructor calls zend_hash_destroy on
+     *     that same hash, which frees `arData - HT_HASH_SIZE(nTableMask)`.
+     *
+     * Both looked like unrelated engine bugs and neither is. It only ever reached
+     * the first thread to run code, which is why a suite whose requests all ran on
+     * pooled threads passed while the same request crashed on the thread that
+     * started the engine -- the single most misleading fact in the investigation.
+     *
+     * The `zend_catch` this used to have could not have helped anyway: it restored
+     * `EG(bailout)` through the same wrong pointer and then read `__orig_bailout`
+     * from wherever that landed. PHP's own SAPIs never guard this call (see
+     * php_embed.c and php-cli), which is the other half of why the shape was
+     * wrong.
+     *
+     * So the startup call runs bare. That costs nothing: a bailout during module
+     * startup is fatal by definition (the MINITs have already run), the process
+     * could not recover a half-initialised engine anyway, and this is the one place
+     * where taking the guard is what corrupts memory.
+     *
+     * zend_try is safe once the engine is up, and every later use in this file --
+     * the warm-up request below, request setup, shutdown -- is after zend_startup()
+     * has allocated the offset. */
+    zend_result rc = php_module_startup(&g_sapi_module, &vphp_worker_module_entry);
 
     if (rc != SUCCESS) {
         if (g_last_error[0] == '\0') {
@@ -768,45 +808,29 @@ VPHP_API void vphp_engine_stop(void) {
     }
     zend_try { php_module_shutdown(); } zend_catch { } zend_end_try();
 
-    /* Measured: calling sapi_shutdown() here corrupts the heap on Windows and the
-     * process aborts. The stack is
+    /* Safe now, and it was never the bug.
+     *
+     * This call used to abort the process, and the stack blamed it:
      *
      *   RtlFreeHeap <- free_base <- zend_hash_destroy <- ts_free_id
      *     <- sapi_shutdown <- vphp_engine_stop
      *
      * `sapi_shutdown()`'s only ZTS work is `ts_free_id(sapi_globals_id)`, whose
      * destructor destroys `SG(known_post_content_types)`; `zend_hash_destroy`
-     * frees `arData - HT_HASH_SIZE(nTableMask)`, and the mask reaches it wrong, so
-     * the pointer handed to free() is garbage.
+     * frees `arData - HT_HASH_SIZE(nTableMask)`, so a corrupt mask hands free() a
+     * garbage pointer. The mask *was* corrupt, but the corruption happened during
+     * module startup and had nothing to do with shutdown: `zend_first_try` around
+     * `php_module_startup()` resolved `EG(bailout)` through an
+     * `executor_globals_offset` that was still 0 and wrote a stack pointer over
+     * `SG(known_post_content_types).u.flags` and `.nTableMask`. That is fixed
+     * where it happened -- see the long note in `engine_start_locked()` -- and
+     * this call is correct, and required to release the TSRM storage, once the
+     * hash is intact.
      *
-     * The mask is wrong before shutdown is reached, not because of it: probed at
-     * the top of this function it already reads nonsense (39, 158, 233 across
-     * runs) while `gc`, `nNumUsed`, `nTableSize`, `arData` and `pDestructor` are
-     * all correct and `&SG(...)` resolves to the right address in the TSRM cache.
-     * A hardware write breakpoint on that field shows one write after
-     * `sapi_startup()` initialised it to -16, and it happens inside
-     * `php_module_startup()`.
-     *
-     * Ruled out, each by measurement:
-     *   - struct layout: sizeof(sapi_globals_struct) is 576 and the engine's real
-     *     allocation gap (core_globals_offset - sapi_globals_offset) is 576;
-     *   - `additional_module`, the SAPI callbacks, `ini_entries`,
-     *     `additional_functions`, the startup hook and the warm-up request: each
-     *     was disabled in turn and the crash persisted;
-     *   - the Rust side: the shim compiled as a plain C executable with a plain C
-     *     main() crashes identically;
-     *   - `zend_hash_destroy` being called at all: a hand-written C probe using
-     *     the same headers and toolchain calls `sapi_shutdown()` after
-     *     `php_module_shutdown()` and exits cleanly.
-     *
-     * The field that is wrong is the same one `sapi_read_post_data()` searches,
-     * so it is not only a shutdown problem -- see `vphp_request_begin()`.
-     *
-     * Skipping the call is the correct trade rather than a workaround: it only
-     * frees memory, and only memory the kernel reclaims when this process exits,
-     * which by the ABI's own contract is what happens after `vm_stop`. ePHPm
-     * reached the same conclusion for the same class of hazard and skips module
-     * teardown entirely at exit. */
+     * The order matches PHP's own php_embed_shutdown() and php-cli: modules
+     * first, then the SAPI. */
+    zend_try { sapi_shutdown(); } zend_catch { } zend_end_try();
+
     g_engine_running = 0;
 }
 
@@ -943,20 +967,15 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
      * Leaving the marker set on a bodyless request makes sapi_deactivate()
      * try to drain a body that does not exist.
      *
-     * KNOWN OPEN: with this marker set, `php_request_startup()` reaches
+     * With the marker set, `php_request_startup()` reaches
      * `sapi_read_post_data()`, which looks the content type up in
-     * `SG(known_post_content_types)`. In this build that hash answers a search
-     * wrongly -- measured, not inferred: a hard access violation in
-     * `zend_hash_str_find_bucket` reached from `sapi_read_post_data`, so **any
-     * request carrying a content type aborts the process on Windows**. A GET
-     * through the same path is fine, which is why it went unnoticed.
-     *
-     * The same hash is the one `vphp_engine_stop()` explains at length: its
-     * `nTableMask` is corrupt while every other field is correct. That is why
-     * the marker is not the fault and simply setting it is not the fix. Until
-     * the corruption is understood -- and it is not, after ruling out the layout,
-     * the callbacks, `additional_module`, the INI entries and the Rust side -- a
-     * host must not send a request with a content type to this backend. */
+     * `SG(known_post_content_types)`. That lookup used to abort the process on
+     * any request carrying a content type, while a GET through the same path was
+     * fine. The cause was not this marker and not the lookup: the hash's
+     * `nTableMask` was being overwritten during module startup, and the fix is
+     * where that happened -- see `engine_start_locked()`. Verified both ways:
+     * with the old startup guard the POST aborts, without it the same POST
+     * returns `$_POST` and `php://input` intact. */
     SG(server_context) = info->content_type ? (void *)&g_server_context_marker : NULL;
 
     zend_result rc = FAILURE;

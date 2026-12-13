@@ -7,6 +7,12 @@
 //! `examples/direct_load.rs` was believed to cover it. That example did crash — and it was recorded as a
 //! second-request bug, because the crash arrived while the example was on its way to shutdown.
 //!
+//! The corruption was not in shutdown at all: `zend_first_try` around `php_module_startup()` wrote
+//! `EG(bailout)` through an `executor_globals_offset` that was still 0, overwriting
+//! `SG(known_post_content_types).u.flags` and `.nTableMask`. Shutdown was just the first caller to index
+//! that hash. See the note in `engine_start_locked()`. This test still earns its place either way: it is
+//! the only thing that runs the shutdown path at all, so it is what would catch a real one.
+//!
 //! So this is a subprocess test out of necessity rather than for isolation in the abstract: the only way
 //! to observe shutdown is to let a process die of it.
 //!
@@ -25,6 +31,12 @@ const MODULE_NAMES: &[&str] = &["libvolucer_php.so"];
 /// Set in the child so it does not have to rediscover the module, and so the parent knows which half
 /// of this file it is running.
 const CHILD_MODULE: &str = "VOLUCER_STOP_TEST_MODULE";
+
+/// The two Windows status codes this suite has actually seen from an aborting engine.
+#[cfg(windows)]
+const STATUS_ACCESS_VIOLATION: i32 = 0xc000_0005u32 as i32;
+#[cfg(windows)]
+const STATUS_HEAP_CORRUPTION: i32 = 0xc000_0374u32 as i32;
 
 /// The child half: a complete engine lifecycle, ending in `stop`.
 ///
@@ -45,12 +57,17 @@ fn run_child() -> Option<()> {
     std::fs::write(&script, "<?php echo 'alive';").expect("script");
     let script = script.to_string_lossy().into_owned();
 
+    // A POST, deliberately. The corruption this file was written for lived in the SAPI globals and was
+    // first reached through `sapi_read_post_data()`, so a GET-only child would have sailed past it: the
+    // request below is the shape that aborted the process, and it is what makes this test able to fail
+    // for the reason it exists.
     let view = volucer_module::abi::RequestView::builder()
-        .method("GET")
+        .method("POST")
         .uri(&script)
-        .body(b"")
+        .content_type("application/x-www-form-urlencoded")
+        .body(b"field=value")
         .script(&script)
-        .server("REQUEST_METHOD", "GET")
+        .server("REQUEST_METHOD", "POST")
         .server("SCRIPT_FILENAME", &script)
         .build()
         .expect("the request has no NUL");
@@ -92,13 +109,24 @@ fn starting_a_request_and_stopping_does_not_abort_the_process() {
         .expect("the child process runs");
 
     // An abort on Windows arrives as an exit code, not a panic, so this asserts on the status rather
-    // than only on `success()`. The heap-corruption code is named because it is the specific regression
-    // this file exists for, and a bare "exited with 0xc0000374" would not say why.
-    let detail = if output.status.code() == Some(0xc000_0374u32 as i32) {
-        "\n0xC0000374 is STATUS_HEAP_CORRUPTION: something freed a pointer the heap did not own."
-    } else {
-        ""
+    // than only on `success()`. Both codes seen for this regression are named: the access violation is
+    // the one the corrupted hash produces while a POST is being parsed, and the heap corruption is the
+    // one it produces when shutdown frees the same hash. A bare "exited with 0xc0000005" would not say
+    // why. Off Windows neither code is meaningful, so the assertion speaks for itself.
+    #[cfg(windows)]
+    let detail = match output.status.code() {
+        Some(STATUS_ACCESS_VIOLATION) => {
+            "\n0xC0000005 is STATUS_ACCESS_VIOLATION: something read through a pointer the process does \
+             not own. During request startup that has meant a corrupted SG(known_post_content_types) \
+             mask; see the note in engine_start_locked()."
+        }
+        Some(STATUS_HEAP_CORRUPTION) => {
+            "\n0xC0000374 is STATUS_HEAP_CORRUPTION: something freed a pointer the heap did not own."
+        }
+        _ => "",
     };
+    #[cfg(not(windows))]
+    let detail = "";
     assert!(
         output.status.success(),
         "a process that starts and stops the engine must exit normally; it exited with {:?}.{detail}\n\
