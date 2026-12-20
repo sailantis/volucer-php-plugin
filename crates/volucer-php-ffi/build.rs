@@ -20,6 +20,15 @@ use std::path::PathBuf;
 
 use volucer_php_sdk::Sdk;
 
+/// Whether this build is a *single-threaded host*, which is the only context an NTS engine is legal in.
+///
+/// One predicate rather than two `cfg!` calls at the check, because the check's message and the set of
+/// legal features are one fact: a third single-threaded host feature must not be able to appear
+/// without this gate learning about it.
+fn single_threaded_host() -> bool {
+    cfg!(feature = "host") || cfg!(feature = "serve")
+}
+
 fn main() {
     println!("cargo::rerun-if-changed=shim/volucer_php.c");
     println!("cargo::rerun-if-changed=shim/volucer_php.h");
@@ -38,22 +47,47 @@ fn main() {
         Ok(sdk) => sdk,
         Err(err) => panic!("PHP_SDK_PATH is set but unusable: {err}"),
     };
-    // Every SDK this crate can link is thread safe. An NTS engine cannot run the per-thread
-    // lifecycle this shim implements, and accepting one would produce a wrapper that compiles and
-    // then serialises or corrupts requests.
-    if !sdk.thread_safety.is_zts() {
+    // **The engine's threading model must match the artifact it is compiled into, and the rule runs
+    // both ways.** This crate builds two different things from one shim:
+    //
+    //   * a *single-threaded host* — `--features host` (one engine, one thread, one connection at a
+    //     time) or `--features serve` (one engine, forked per connection, one thread per process).
+    //     NTS is not merely allowed in either, it is the point, because a distro PHP is NTS and its
+    //     extensions are built for the NTS module API;
+    //   * the loadable module, which is built by `volucer-php-module` and refuses NTS on its own.
+    //
+    // So this crate does not refuse NTS outright. What it does refuse is an *unclassifiable* tree,
+    // because `ZTS` decides which `#ifdef` branches are compiled and a wrong guess is a link error at
+    // best.
+    if !sdk.thread_safety.is_zts() && !sdk.thread_safety.is_nts() {
         panic!(
-            "{} is not a ZTS PHP build ({:?}); volucer-php-ffi requires thread safety",
+            "{} is a PHP SDK whose threading model cannot be established ({:?}); a build cannot \
+             choose ZTS or NTS for it, because the two are different ABIs",
             root.display(),
             sdk.thread_safety
         );
     }
+    if sdk.thread_safety.is_nts() && !single_threaded_host() {
+        // A non-host build of *this* crate exists only to be linked into a module or a test binary
+        // that runs lanes, and an NTS engine there is the silent-corruption case: `ZEND_TLS`
+        // collapses to plain `static`, `vphp_thread_attach()` sees `g_attached` already set and
+        // returns success on a thread with no executor of its own. Refusing here is the only
+        // defence that is cheap and unambiguous; the module's own `build.rs` refuses the same thing.
+        panic!(
+            "{} is a non-thread-safe (NTS) PHP build, and this crate is being built without a \
+             single-threaded host feature (`host` or `serve`). An NTS engine can only be used by one \
+             thread per process; build a host with `--features host`, or point PHP_SDK_PATH at a ZTS \
+             SDK",
+            root.display()
+        );
+    }
     println!(
-        "cargo::warning=volucer-php-ffi linking PHP {} from {} ({:?}/{:?})",
+        "cargo::warning=volucer-php-ffi linking PHP {} from {} ({:?}/{:?}/{:?})",
         sdk.header_version,
         sdk.root.display(),
         sdk.layout,
-        sdk.linkage
+        sdk.linkage,
+        sdk.thread_safety
     );
 
     compile_shim(&sdk);
@@ -129,7 +163,7 @@ fn link_engine(sdk: &Sdk) {
     if sdk.links_shared_engine() {
         if let Some(dll) = &sdk.engine_dll {
             // Windows: php8embed.lib is a small static archive whose objects import the engine from
-            // php8ts.dll; the engine's own dependencies are DLLs beside it, not link inputs.
+            // its DLL; the engine's own dependencies are DLLs beside it, not link inputs.
             println!("cargo::rustc-link-lib=static=php8embed");
             // The import library is not beside the DLL: windows.php.net puts it in `dev/` and
             // `lib/`. Asking the linker without those paths fails with "cannot open php8ts.lib",
@@ -139,7 +173,19 @@ fn link_engine(sdk: &Sdk) {
                     println!("cargo::rustc-link-search=native={}", dir.display());
                 }
             }
-            println!("cargo::rustc-link-lib=dylib=php8ts");
+            // **The engine's name is not constant: it is `php8ts.lib` for a ZTS SDK and
+            // `php8.lib` for an NTS one.** Hardcoding the `ts` spelling linked an NTS SDK against a
+            // library that is simply not in that package, which is a linker error rather than a
+            // wrong binary — but only because the name differs. Read the stem from the file the
+            // SDK actually has.
+            let engine_stem = sdk
+                .engine_import_lib
+                .as_deref()
+                .or(Some(dll.as_path()))
+                .and_then(|path| path.file_stem())
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("php8");
+            println!("cargo::rustc-link-lib=dylib={engine_stem}");
             if let Some(dir) = dll.parent() {
                 println!("cargo::rustc-link-arg=/LIBPATH:{}", dir.display());
             }

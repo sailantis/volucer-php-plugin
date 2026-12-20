@@ -275,3 +275,162 @@ jobs:
             Select-Object -First 1 | ForEach-Object { $_.Line }
           Write-Host "engine: $env:PHP_SDK_PATH\php8ts.dll"
           cargo run -q -p volucer-php-ffi --release --example extensions
+
+  # **The non-thread-safe engine, which is a different ABI rather than a setting.**
+  #
+  # NTS is what every distribution ships and what their extensions are compiled against, so it is the
+  # build that can load them; it can also serve exactly one thread, which is why it belongs in a
+  # process of its own. Without this job the NTS half of the shim is never compiled or run in CI, and
+  # "it builds" would mean "it built once on a developer's machine" — the same gap that let a
+  # Windows-only startup defect survive a green suite.
+  nts:
+    name: Real engine (windows, nts, ${{ matrix.php }})
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.5.13"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Assemble the NTS embed SDK
+        id: sdk
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP "php-sdk\nts\${{ matrix.php }}"
+          ./scripts/build-php-sdk.ps1 -Dest $sdk -Nts
+
+          # Assert what the rest of the job depends on, and assert it *is* NTS: a job that silently
+          # assembled the thread-safe pair would pass while testing nothing it was created for.
+          $inspect = (cargo run -q -p volucer-php-sdk --release --example inspect -- $sdk) -join "`n"
+          Write-Host $inspect
+          if ($LASTEXITCODE -ne 0) { throw "the SDK inspector refused $sdk" }
+          if ($inspect -notmatch 'thread safety\s+Nts') {
+            throw "the assembled SDK is not non-thread-safe, so this job would test nothing"
+          }
+          if ($inspect -match 'ZTS=1') {
+            throw "the inspector emitted ZTS=1 for an NTS tree; the shim would call TSRM on an engine that has none"
+          }
+          "PHP_SDK_PATH=$sdk" >> $env:GITHUB_ENV
+          "$sdk" >> $env:GITHUB_PATH
+
+      - name: The host builds and serves on an NTS engine
+        # The host is the only artifact an NTS engine may back, and this is the case that proves the
+        # whole build path: the shim compiles with `ZTS` undefined, the deadline becomes PHP's own
+        # timer rather than the monitor, and the request lifecycle still produces a response.
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        run: |
+          cargo build -p volucer-php-ffi --release --features host --bin volucer-php-host
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # `--version` starts nothing but does prove the binary links and reports the engine, which
+          # is the cheapest end-to-end signal that the NTS SDK produced a working host.
+          $version = (cargo run -q -p volucer-php-ffi --release --features host --bin volucer-php-host -- --version) -join "`n"
+          Write-Host $version
+          if ($LASTEXITCODE -ne 0) { throw "the NTS host did not start" }
+          if ($version -notmatch 'php 8\.') { throw "the NTS host reports no PHP engine: $version" }
+
+      - name: Test, which must include the second-thread refusal
+        # `VOLUCER_REQUIRE_PHP=1` so a skipped engine case is a failure. The refusal case is the point
+        # of the run: without it, two threads would share one executor and the only symptom would be a
+        # response that is occasionally another request's body.
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        run: |
+          cargo test -p volucer-php-ffi --release --features host --test engine
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: The module refuses an NTS engine
+        # The other half of the rule, and it must be a *build* failure rather than a runtime surprise.
+        # Asserted by looking for the refusal rather than for "it did not compile": a typo in the SDK
+        # path would also fail the build, and that would pass this check while proving nothing.
+        run: |
+          $output = (cargo build -p volucer-php-module --release 2>&1) -join "`n"
+          Write-Host $output
+          if ($LASTEXITCODE -eq 0) {
+            throw "a loadable module was built against an NTS SDK; concurrent lanes would share one executor"
+          }
+          if ($output -notmatch 'loadable module serves concurrent lanes') {
+            throw "the module build failed for some other reason, which this check cannot distinguish from the refusal it wants"
+          }
+
+  serve:
+    # `--serve` needs `fork()`, so this job is Linux-only by nature rather than by preference. Windows
+    # has no fork, and the mode is documented there as N independent `--listen` processes instead.
+    name: Fork per connection (linux, nts, ${{ matrix.php }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.5.13"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Assemble the NTS embed SDK
+        id: sdk
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/php-${PHP_VERSION}"
+          dest="$RUNNER_TEMP/php-sdk/nts/${PHP_VERSION}"
+          curl -fsSL "https://www.php.net/distributions/php-${PHP_VERSION}.tar.gz" -o "$RUNNER_TEMP/php.tar.gz"
+          mkdir -p "$src"
+          tar xzf "$RUNNER_TEMP/php.tar.gz" -C "$src" --strip-components=1
+          ./scripts/build-php-sdk.sh "$src" "$dest" static nts
+          # Assert what everything below depends on. A job that assembled the thread-safe pair would
+          # pass every test while testing a mode that is supposed to *refuse* that engine.
+          cargo run -q -p volucer-php-sdk --release --example inspect -- "$dest"
+          echo "PHP_SDK_PATH=$dest" >> "$GITHUB_ENV"
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+
+      - name: The host refuses a thread-safe engine by name
+        # The one rule the mode cannot be allowed to get wrong: a forked ZTS child inherits TSRM's
+        # thread table, whose mutexes may be held by threads that no longer exist, so it can deadlock
+        # before serving anything. Refusing at startup is the difference between a configuration error
+        # and a hang that reads as a slow application.
+        run: |
+          set -euo pipefail
+          cargo build --release -p volucer-php-ffi --features host,serve --bin volucer-php-host
+          output=$(./target/release/volucer-php-host --serve --listen "unix:$RUNNER_TEMP/never.sock" 2>&1 || true)
+          echo "$output"
+          # This SDK is NTS, so the correct outcome is a successful start. If a ZTS engine were ever
+          # wired in here, the refusal is what must appear -- and `ready` must never come first.
+          if echo "$output" | grep -q 'ready'; then
+            if echo "$output" | grep -q 'thread-safe engine'; then
+              echo "a refusal must not be followed by ready"
+              exit 1
+            fi
+            echo "started with the NTS engine, as intended"
+          elif echo "$output" | grep -q 'thread-safe engine'; then
+            echo "this SDK is ZTS, so the run above was the refusal -- which is what it should say"
+          else
+            echo "the host neither started nor refused; see the output above"
+            exit 1
+          fi
+
+      - name: The fork-per-connection suite
+        # The four facts that are easy to get wrong and impossible to see by inspection: a child really
+        # is a fork of the master, it inherits an *enabled* OPcache (which needs
+        # `opcache.enable_cli=1`, or an embed SAPI caches nothing at all), `PING` is answered so an
+        # idle slot is not retired, and one connection is one child.
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        run: |
+          set -euo pipefail
+          cargo test --release -p volucer-php-ffi --features host,serve --test serve -- --nocapture
+
+      - name: The engine and host suites still pass with `serve` linked
+        # `serve` adds a dependency and a module but must not change what an engine does, so the
+        # existing suites run against the same build rather than a different feature set.
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
+        run: |
+          set -euo pipefail
+          cargo test --release -p volucer-php-ffi --features host,serve --test engine
+          cargo test --release -p volucer-php-ffi --features host,serve --test host

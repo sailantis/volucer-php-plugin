@@ -29,6 +29,14 @@ volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language
 # The host-side ABI: the loader, the manifest and the package verifier. By tag — see the comment above
 # the workspace table for why, and for the two arrangements that did not work.
 volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
+# The worker protocol's codec. `--serve` writes frames with it rather than with a second
+# implementation of the same 16-byte header: the codec is symmetric by construction, so the bytes this
+# host writes are the bytes Volucer's own client reads, and a divergence is a compile error rather
+# than a protocol mismatch at a customer's first request.
+#
+# By tag for the same reason as `volucer-module`, and it is not on crates.io — the API answers 404 for
+# `volucer-worker`, so a version pin would resolve from nothing.
+volucer-worker = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
 volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
 volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
 volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }

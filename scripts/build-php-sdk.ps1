@@ -30,8 +30,20 @@
 .PARAMETER Force
     Reassemble even when <dest> already looks like a complete SDK.
 
+.PARAMETER Nts
+    Assemble a *non-thread-safe* SDK from the `nts-` artifacts instead of the thread-safe `ts-` ones.
+
+    The two are different ABIs, not two settings of one: NTS is what every distribution ships and what
+    their extensions are compiled against, so an embedded engine built this way can load them. It can
+    also only serve one thread, which is why it belongs in a process of its own — see the plugin
+    README. The merge is asserted in both directions, because an NTS devel pack dropped into a TS
+    runtime zip compiles and then desynchronises the TSRM cache.
+
 .EXAMPLE
-    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13
+    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13-zts
+
+.EXAMPLE
+    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13-nts -Nts
 
 .NOTES
     The thread-safety marker is the *only* thing distinguishing the two runtime zips by content, and
@@ -49,7 +61,11 @@ param(
     # body, so a reference to a script variable there would be unbound.
     [string] $Version = '8.5.13',
 
-    [switch] $Force
+    [switch] $Force,
+
+    # Assemble the NTS pair instead of the thread-safe one. Off by default, so an existing caller
+    # keeps the SDK it always got.
+    [switch] $Nts
 )
 
 Set-StrictMode -Version Latest
@@ -83,6 +99,15 @@ function Get-VerifiedZip {
     }
 }
 
+# The engine's file name carries the threading model, and it is the only thing that does:
+# `php8ts.dll` is thread safe, `php8.dll` is not. Both spellings have to be named, because looking
+# only for `ts` reported an NTS tree as "not a thread-safe build" — a correct answer to the wrong
+# question.
+$EngineDllName = if ($Nts) { 'php8.dll' } else { 'php8ts.dll' }
+$EngineLibName = if ($Nts) { 'php8.lib' } else { 'php8ts.lib' }
+
+# Whether an include tree is thread safe, as `--disable-zts` in its configure line says. The win32
+# configure defaults to thread safe and passes no flag, so absence is ZTS rather than unknown.
 function Test-ZtsHeaders {
     param([string] $IncludeDir)
 
@@ -94,8 +119,6 @@ function Test-ZtsHeaders {
     if (-not $line) {
         throw "$config has no CONFIGURE_COMMAND, so thread safety cannot be established"
     }
-    # An explicit --disable-zts is the only unambiguous NTS signal; the win32 default is thread safe
-    # and passes no flag, so absence of --enable-zts means ZTS rather than "unknown".
     if ($line.Line -match '--disable-zts') { return $false }
     return $true
 }
@@ -123,9 +146,12 @@ if ($release.version -ne $Version) {
         "against a publisher checksum.")
 }
 
-$variant = $release.PSObject.Properties["ts-$Toolset-$Arch"]
+# The two artifact families differ by this prefix and nothing else, which is also why the merged
+# tree has to be re-checked rather than trusted.
+$variantPrefix = if ($Nts) { 'nts' } else { 'ts' }
+$variant = $release.PSObject.Properties["$variantPrefix-$Toolset-$Arch"]
 if (-not $variant) {
-    throw "releases.json has no thread-safe $Toolset $Arch build for $Version"
+    throw "releases.json has no $variantPrefix $Toolset $Arch build for $Version"
 }
 $variant = $variant.Value
 
@@ -139,8 +165,8 @@ $devel = $variant.devel_pack
 
 if ((Test-Path $Dest) -and -not $Force) {
     $already = (Test-Path (Join-Path $Dest 'php8embed.lib')) -and
-               (Test-Path (Join-Path $Dest 'php8ts.dll')) -and
-               (Test-Path (Join-Path $Dest 'include\main\php.h'))
+               (Test-Path (Join-Path $Dest 'include\main\php.h')) -and
+               (Test-Path (Join-Path $Dest $EngineDllName))
     if ($already) {
         $marker = Join-Path $Dest '.volucer-php-sdk'
         if (Test-Path $marker) {
@@ -179,8 +205,8 @@ try {
     if (-not (Test-Path (Join-Path $runtimeDir 'php8embed.lib'))) {
         throw "the runtime zip has no php8embed.lib; it is not an embed-capable build"
     }
-    if (-not (Test-Path (Join-Path $runtimeDir 'php8ts.dll'))) {
-        throw "the runtime zip has no php8ts.dll; it is not a thread-safe build"
+    if (-not (Test-Path (Join-Path $runtimeDir $EngineDllName))) {
+        throw "the runtime zip has no $EngineDllName; it is not a $variantPrefix build"
     }
 
     # Refuse to merge a mismatched pair before writing anything.
@@ -190,7 +216,14 @@ try {
         $found = if ($headerVersion) { $headerVersion.Matches[0].Groups[1].Value } else { 'unknown' }
         throw "the devel pack's headers say $found, not $Version"
     }
-    if (-not (Test-ZtsHeaders -IncludeDir (Join-Path $develRoot 'include'))) {
+    $develIsZts = Test-ZtsHeaders -IncludeDir (Join-Path $develRoot 'include')
+    # The pair must agree in both directions. A mismatch compiles and links, then either
+    # desynchronises the TSRM cache (NTS headers over a TS engine) or calls TSRM functions an NTS
+    # engine does not export (TS headers over an NTS engine) — neither is a clean link error.
+    if ($Nts -and $develIsZts) {
+        throw "the devel pack is thread safe but -Nts asked for the --disable-zts pack"
+    }
+    if ((-not $Nts) -and (-not $develIsZts)) {
         throw "the devel pack is an NTS build (--disable-zts); this SDK must be thread safe"
     }
 
@@ -200,13 +233,17 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $Dest 'lib') | Out-Null
     Copy-Item -Path (Join-Path $develRoot 'lib\*') -Destination (Join-Path $Dest 'lib') -Recurse -Force
 
-    # The two facts the rest of the build depends on, asserted rather than assumed.
+    # The facts the rest of the build depends on, asserted rather than assumed. The engine name and
+    # the header tree's thread model have to agree with what was asked for, or a later compile picks
+    # up the wrong half of the pair.
     if (-not (Test-Path (Join-Path $Dest 'php8embed.lib'))) { throw "merge produced no php8embed.lib" }
-    if (-not (Test-Path (Join-Path $Dest 'php8ts.dll'))) { throw "merge produced no php8ts.dll" }
-    if (-not (Test-ZtsHeaders -IncludeDir (Join-Path $Dest 'include'))) { throw "merge produced an NTS header tree" }
+    if (-not (Test-Path (Join-Path $Dest $EngineDllName))) { throw "merge produced no $EngineDllName" }
+    $mergedIsZts = Test-ZtsHeaders -IncludeDir (Join-Path $Dest 'include')
+    if ($Nts -and $mergedIsZts) { throw "merge produced a thread-safe header tree in an -Nts build" }
+    if ((-not $Nts) -and (-not $mergedIsZts)) { throw "merge produced an NTS header tree in a thread-safe build" }
 
     Set-Content -Path (Join-Path $Dest '.volucer-php-sdk') -Encoding ASCII -NoNewline `
-        -Value "php $Version $Toolset $Arch (runtime $($runtime.path) + devel $($devel.path))"
+        -Value "php $Version $Toolset $Arch $variantPrefix (runtime $($runtime.path) + devel $($devel.path))"
 
     Write-Host "SDK at $Dest"
 }

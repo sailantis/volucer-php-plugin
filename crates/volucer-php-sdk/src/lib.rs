@@ -86,11 +86,57 @@ pub enum ThreadSafety {
     Unknown,
 }
 
+impl std::fmt::Display for ThreadSafety {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl ThreadSafety {
     /// Whether this is thread safe.
     #[must_use]
     pub fn is_zts(self) -> bool {
         self == ThreadSafety::Zts
+    }
+
+    /// The short name an operator and a manifest both use.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThreadSafety::Zts => "zts",
+            ThreadSafety::Nts => "nts",
+            ThreadSafety::Unknown => "unknown",
+        }
+    }
+
+    /// Whether this build is explicitly non-thread-safe.
+    ///
+    /// **Not the same as `!is_zts()`**, because [`Unknown`](Self::Unknown) also fails that test and
+    /// must never be treated as a licence to build NTS: an unreadable tree would then produce a
+    /// single-threaded engine that a host attaches lanes to, which corrupts rather than fails.
+    #[must_use]
+    pub fn is_nts(self) -> bool {
+        self == ThreadSafety::Nts
+    }
+
+    /// What a Windows engine's file name says, for the pairing check.
+    ///
+    /// `php8ts.dll` is thread safe and `php8.dll` is not — the `ts` is the whole of the distinction
+    /// in the name, which is why it is read rather than assumed.
+    #[must_use]
+    pub fn from_engine_file_name(path: &std::path::Path) -> Self {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if stem.ends_with("ts") {
+            ThreadSafety::Zts
+        } else if stem.starts_with("php") {
+            ThreadSafety::Nts
+        } else {
+            ThreadSafety::Unknown
+        }
     }
 }
 
@@ -183,12 +229,16 @@ pub enum SdkError {
     },
 
     #[error(
-        "this SDK's headers are configured with --disable-zts (NTS) but {engine} is a thread-safe \
-         engine; merge the devel pack from the same release, which is the TS one"
+        "these headers are {headers} and the engine beside them is {engine}; a devel pack and a \
+         release zip must come from the same release, and one that is thread safe must be paired \
+         with a thread-safe pack — merging an NTS pack with a TS zip compiles and then \
+         desynchronises the TSRM cache"
     )]
     ThreadSafetyMismatch {
-        /// The engine that disagreed.
-        engine: String,
+        /// What the headers say.
+        headers: ThreadSafety,
+        /// What the engine's own name or resource says.
+        engine: ThreadSafety,
     },
 }
 
@@ -407,17 +457,30 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
 
     // The shared engine, when this is a Windows shared build. `php8ts.lib` is an import library; a
     // static `php8embed.lib` needs none, so its absence is not an error.
+    //
+    // **The NTS names are here deliberately, and their absence was a real limitation.** A
+    // windows.php.net runtime zip carries either `php8ts.dll` or `php8.dll`, and the two are the
+    // same release built with `--enable-zts` or `--disable-zts`. Looking only for the `ts` spelling
+    // reported "not a thread-safe build" for an NTS tree, which is the correct *pairing* answer but
+    // the wrong *diagnosis*: it read as a broken download rather than as an SDK this can now use.
     let engine_candidates = [
         root.join("lib").join("php8ts.lib"),
         root.join("dev").join("php8ts.lib"),
+        root.join("lib").join("php8.lib"),
+        root.join("dev").join("php8.lib"),
     ];
     let engine_import_lib = engine_candidates
         .iter()
         .find(|path| path.is_file())
         .cloned();
-    let engine_dll = [root.join("php8ts.dll"), root.join("lib").join("php8ts.dll")]
-        .into_iter()
-        .find(|path| path.is_file());
+    let engine_dll = [
+        root.join("php8ts.dll"),
+        root.join("lib").join("php8ts.dll"),
+        root.join("php8.dll"),
+        root.join("lib").join("php8.dll"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file());
 
     // A devel pack alone has headers and the import library but never the embed archive; the check
     // above already refused it, so this only distinguishes the useful Windows shape.
@@ -468,7 +531,7 @@ impl Sdk {
     /// # Errors
     ///
     /// [`SdkError::VersionMismatch`] when the headers and the engine disagree,
-    /// [`SdkError::ThreadSafetyMismatch`] when the headers are NTS and the engine is thread safe.
+    /// [`SdkError::ThreadSafetyMismatch`] when the headers and the engine disagree about ZTS.
     pub fn validate(&self) -> Result<(), SdkError> {
         if let Some(engine) = &self.engine_version {
             if engine != &self.header_version {
@@ -478,16 +541,32 @@ impl Sdk {
                 });
             }
         }
-        if self.thread_safety == ThreadSafety::Nts && self.engine_dll.is_some() {
-            // A `php8ts.dll` is thread safe by name and by build; NTS headers over it would compile
-            // against the non-threaded accessors and desynchronise the TSRM cache.
-            return Err(SdkError::ThreadSafetyMismatch {
-                engine: self
-                    .engine_dll
-                    .as_ref()
-                    .map(|dll| dll.display().to_string())
-                    .unwrap_or_default(),
-            });
+        // **Both directions are a mismatch, and the second was the one that could not be built.**
+        // The check used to fire only for NTS headers over a TS engine — the pairing that cannot
+        // link. The reverse is just as wrong and compiles: TS headers over `php8.dll` would take the
+        // `ZTS` branches of every `#ifdef`, so the wrapper would call `ts_resource()` against an
+        // engine that has no TSRM at all. Naming a thread model is the only thing that makes either
+        // direction checkable, which is why the engine's own file name is read for it.
+        if let Some(dll) = &self.engine_dll {
+            let engine_safety = ThreadSafety::from_engine_file_name(dll);
+            let headers = self.thread_safety;
+            if headers != ThreadSafety::Unknown
+                && engine_safety != ThreadSafety::Unknown
+                && headers != engine_safety
+            {
+                return Err(SdkError::ThreadSafetyMismatch {
+                    headers,
+                    engine: engine_safety,
+                });
+            }
+            // A `php8ts.dll` beside NTS headers was the original defect this check exists for, and
+            // it must keep failing even when the name is the only evidence available.
+            if headers == ThreadSafety::Nts && engine_safety == ThreadSafety::Zts {
+                return Err(SdkError::ThreadSafetyMismatch {
+                    headers,
+                    engine: engine_safety,
+                });
+            }
         }
         Ok(())
     }
@@ -495,24 +574,44 @@ impl Sdk {
     /// The `-D` defines a C compile and a bindgen run must both receive.
     ///
     /// Both halves have to agree, or one of them sees a different branch of every `#ifdef` in PHP's
-    /// headers. `ZTS` is forced here rather than trusted from the headers for the reason the official
-    /// Windows zips present: their `config.w32.h` carries no `#define ZTS 1`, but the engine is
-    /// thread safe and the headers are meant to be compiled with `ZTS` defined.
+    /// headers. `ZTS` is forced for a **ZTS** tree rather than trusted from the headers, for the
+    /// reason the official Windows zips present: their `config.w32.h` carries no `#define ZTS 1`,
+    /// but the engine is thread safe and the headers are meant to be compiled with `ZTS` defined.
+    ///
+    /// **The define follows the engine, not the platform, and emitting it unconditionally was the
+    /// thing that made an NTS build impossible.** `ZTS` selects the `#ifdef` branches that call
+    /// `ts_resource()`, `ts_free_thread()` and `tsrm_shutdown()` — none of which exist in an NTS
+    /// engine — and turns `ZEND_TLS` into real TLS. Compiling an NTS tree with `ZTS` set asks the
+    /// linker for TSRM symbols a non-threaded engine does not export, so the failure is a link error
+    /// in a file that looks unrelated.
+    ///
+    /// [`Unknown`](ThreadSafety::Unknown) deliberately yields the same answer as ZTS: a tree that
+    /// cannot be classified must not silently become single-threaded.
     #[must_use]
     pub fn defines(&self) -> Vec<String> {
-        let mut defines = vec!["ZTS=1".to_string()];
+        let mut defines = Vec::new();
+
+        // The Windows toolchain macros describe the ABI, not the threading model, so they are
+        // emitted for both flavors.
+        if self.engine_dll.is_some() {
+            defines.push("ZEND_WIN32".to_string());
+            defines.push("PHP_WIN32".to_string());
+            defines.push("ZEND_DEBUG=0".to_string());
+        }
+
+        if self.thread_safety.is_nts() {
+            // No `ZTS`, no TSRM cache define: an NTS engine has no thread-local cache to point at,
+            // and `ZEND_ENABLE_STATIC_TSRMLS_CACHE` would declare a variable nothing exports.
+            return defines;
+        }
+
+        defines.push("ZTS=1".to_string());
         match self.linkage {
             // The engine owns the TSRM cache and exports an accessor for it. A static cache here
             // would be a thread-local in *this* binary that the engine never writes, so every
             // EG()/SG() access would read a zeroed cache. Measured on a `--enable-embed=shared`
             // Linux build: `libphp.so` exports `tsrm_get_ls_cache`, not `_tsrm_ls_cache`.
-            Linkage::Shared => {
-                if self.engine_dll.is_some() {
-                    defines.push("ZEND_WIN32".to_string());
-                    defines.push("PHP_WIN32".to_string());
-                    defines.push("ZEND_DEBUG=0".to_string());
-                }
-            }
+            Linkage::Shared => {}
             Linkage::Static => {
                 defines.push("ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string());
             }
@@ -581,7 +680,15 @@ mod tests {
     }
 
     /// windows.php.net: headers at `include/`, `php8embed.lib` at the root, engine in `dev/`.
-    fn windows_zip(root: &Path, version: &str, configure: &str) {
+    ///
+    /// `thread_safe` decides the engine's *name*, which is the only thing that distinguishes the two
+    /// runtime zips on disk (`php8ts.dll` versus `php8.dll`).
+    fn windows_zip_with(root: &Path, version: &str, configure: &str, thread_safe: bool) {
+        let (engine_dll, engine_lib) = if thread_safe {
+            ("php8ts.dll", "php8ts.lib")
+        } else {
+            ("php8.dll", "php8.lib")
+        };
         write(&root.join("include/main/php.h"), "#pragma once\n");
         write(
             &root.join("include/main/php_version.h"),
@@ -592,8 +699,12 @@ mod tests {
             &format!("/* Configure line */\n#define CONFIGURE_COMMAND \"{configure}\"\n"),
         );
         write(&root.join("php8embed.lib"), "lib");
-        write(&root.join("dev/php8ts.lib"), "lib");
-        write(&root.join("php8ts.dll"), "MZ");
+        write(&root.join("dev").join(engine_lib), "lib");
+        write(&root.join(engine_dll), "MZ");
+    }
+
+    fn windows_zip(root: &Path, version: &str, configure: &str) {
+        windows_zip_with(root, version, configure, true);
     }
 
     #[test]
@@ -670,13 +781,105 @@ mod tests {
     #[test]
     fn nts_headers_over_a_thread_safe_engine_are_refused() {
         let root = scratch("nts-over-ts");
-        windows_zip(&root, "8.5.13", "--disable-zts");
+        // The original defect: NTS headers merged into a *thread-safe* release zip, which compiles
+        // and then desynchronises the TSRM cache. The engine name is what gives it away.
+        windows_zip_with(&root, "8.5.13", "--disable-zts", true);
 
         // `inspect` validates the pairing itself, so the mistake never reaches a build.
         let error = inspect(&root).unwrap_err();
         assert!(
             matches!(error, SdkError::ThreadSafetyMismatch { .. }),
             "NT headers over a TS engine must be refused, got {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thread_safe_headers_over_an_nts_engine_are_refused() {
+        // The reverse mistake, which compiles and links far enough to call `ts_resource()` against
+        // an engine with no TSRM at all. It was not checked before, and it cannot be checked without
+        // the engine's own name.
+        let root = scratch("ts-over-nts");
+        windows_zip_with(&root, "8.5.13", "--enable-snapshot-build", false);
+
+        let error = inspect(&root).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SdkError::ThreadSafetyMismatch {
+                    headers: ThreadSafety::Zts,
+                    engine: ThreadSafety::Nts,
+                }
+            ),
+            "TS headers over an NTS engine must be refused, got {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_consistent_nts_windows_tree_is_a_usable_sdk() {
+        let root = scratch("nts-pair");
+        windows_zip_with(&root, "8.5.13", "--disable-zts", false);
+
+        let sdk = inspect(&root).unwrap();
+        assert_eq!(sdk.thread_safety, ThreadSafety::Nts);
+        assert_eq!(sdk.thread_safety, ThreadSafety::Nts);
+        assert!(sdk.engine_dll.as_ref().unwrap().ends_with("php8.dll"));
+        assert!(sdk
+            .engine_import_lib
+            .as_ref()
+            .unwrap()
+            .ends_with("php8.lib"));
+
+        // No `ZTS`: an NTS engine exports no TSRM entry points, so asking for them would be a link
+        // error in a file that does not mention threads.
+        let defines = sdk.defines();
+        assert!(
+            !defines.contains(&"ZTS=1".to_string()),
+            "an NTS tree must not be compiled with ZTS, got {defines:?}"
+        );
+        assert!(
+            !defines
+                .iter()
+                .any(|define| define.starts_with("ZEND_ENABLE_STATIC_TSRMLS_CACHE")),
+            "an NTS engine has no TSRM cache to point at, got {defines:?}"
+        );
+        // The Windows ABI macros are not about threading and stay.
+        assert!(defines.contains(&"ZEND_WIN32".to_string()));
+        assert!(defines.contains(&"PHP_WIN32".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_consistent_nts_unix_tree_is_a_usable_sdk() {
+        let root = scratch("nts-unix");
+        ephpm_sdk(&root, "8.5.12", false);
+
+        let sdk = inspect(&root).unwrap();
+        assert_eq!(sdk.thread_safety, ThreadSafety::Nts);
+        assert_eq!(sdk.linkage, Linkage::Static);
+        assert!(!sdk.defines().contains(&"ZTS=1".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unknown_thread_model_keeps_the_thread_safe_defines() {
+        // A tree that cannot be classified must not quietly become single-threaded: the cost of
+        // guessing "NTS" is a corrupt server, and the cost of guessing "ZTS" is a link error.
+        let root = scratch("unknown-safety");
+        write(&root.join("include/main/php.h"), "#pragma once\n");
+        write(
+            &root.join("include/main/php_version.h"),
+            &version_header("8.5.13"),
+        );
+        write(&root.join("php8embed.lib"), "lib");
+
+        let sdk = inspect(&root).unwrap();
+        assert_eq!(sdk.thread_safety, ThreadSafety::Unknown);
+        let defines = sdk.defines();
+        assert!(
+            defines.contains(&"ZTS=1".to_string()),
+            "an unclassifiable tree must not become single-threaded, got {defines:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

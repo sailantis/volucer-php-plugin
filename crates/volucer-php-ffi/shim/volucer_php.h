@@ -61,7 +61,14 @@ typedef enum {
     /* This thread never called vphp_thread_attach(). */
     VPHP_NOT_ATTACHED = -6,
     /* php_request_begin() was not called, or it failed. */
-    VPHP_NO_REQUEST = -7
+    VPHP_NO_REQUEST = -7,
+    /* **This engine serves exactly one thread and one already has it.** Only an NTS
+     * engine reports this: `ZEND_TLS` collapses to plain `static` there, so a second
+     * `vphp_thread_attach()` would otherwise report success and share one executor,
+     * one output buffer and one set of SAPI globals between lanes — which corrupts
+     * responses intermittently rather than failing. A host must treat this as a
+     * startup error it can report, never as a retry. */
+    VPHP_THREAD_TAKEN = -8
 } vphp_outcome;
 
 /* One HTTP request, borrowed by the engine for the duration of the request.
@@ -158,6 +165,27 @@ VPHP_API int vphp_thread_attach(void);
  * destructors and session writes then happen before the next request rather
  * than inside it. */
 VPHP_API void vphp_thread_detach(void);
+
+/* Adopt an engine that this process inherited through `fork()`.
+ *
+ * Call it in the child, once, before attaching a thread or serving anything. It re-records which
+ * thread owns the engine and discards the per-lane state that belonged to the parent's in-flight
+ * request.
+ *
+ * **Required when the child forks on a thread that is not the engine's own** -- a master that accepts
+ * on one thread while another booted the engine, or a fork taken while a request is in flight.
+ * Without it such a child cannot attach at all (`VPHP_THREAD_TAKEN`), and `vphp_thread_attach`
+ * refuses with a message naming this function. A child forked *on* the engine's thread, which is the
+ * arrangement `--serve` uses, inherits an identity that still matches, so the call is correct there
+ * too and simply has nothing to repair.
+ *
+ * **NTS only.** A ZTS engine is refused with an explanation: the child inherits TSRM's thread table,
+ * whose mutexes may be held by threads that do not exist in the child, and a ZTS engine does not need
+ * fork in the first place because it already serves concurrent lanes in one process.
+ *
+ * Returns VPHP_OK, or VPHP_NO_ENGINE when nothing is running, or VPHP_STARTUP_FAILED in the parent
+ * process, on a platform without `fork()`, or under ZTS. `vphp_last_error()` says which. */
+VPHP_API int vphp_adopt_after_fork(void);
 
 /* -------------------------------------------------------------------------
  * One request

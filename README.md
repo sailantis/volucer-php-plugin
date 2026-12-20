@@ -13,24 +13,33 @@ other. Loading several Zend engines into one address space is what this design e
 share process-global allocator, SAPI, signal and extension state, and an extension compiled for one
 module API cannot be loaded by the other.
 
+**Two threading models, one per artifact.** The loadable module is built for a thread-safe (ZTS)
+engine because it serves several lanes at once; the isolated host process accepts either and is the
+only artifact a non-thread-safe (NTS) engine may back, which is what lets it load a distribution's
+extensions and use a real SAPI for uploads. The rule is enforced at build, manifest and load time
+rather than documented — see [ZTS *or* NTS](#zts-or-nts-and-which-artifact-may-have-which).
+
 ## Status
 
-The engine-embedding layer works end to end against a real PHP 8.5 engine; the network host that
-Volucer will talk to is the next piece.
+The engine-embedding layer works end to end against a real PHP 8.5 engine, in both threading models, and
+both network shapes of the host work: one engine per process, and one boot with a `fork()`ed child per
+connection.
 
 | Part | State |
 |---|---|
 | `volucer-language-protocol` | Implemented: framing, checksum negotiation, both channel halves, streaming, telemetry, round-trip tests |
-| `volucer-plugin` | Implemented: manifest, ABI negotiation, path validation, plugin discovery || `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing NTS-over-TS and version-mismatched pairings |
-| `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture |
-| `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK |
+| `volucer-plugin` | Implemented: manifest, ABI negotiation, path validation, plugin discovery |
+| `volucer-php-sdk` | Implemented: locates and validates a PHP embed SDK, refusing a version mismatch and either thread-model mismatch (NTS-over-TS and TS-over-NTS) |
+| `volucer-php-ffi` — C SAPI shim | Implemented: engine lifecycle, SAPI callbacks, request lifecycle, bailout containment, response capture; compiles for a **ZTS or an NTS** engine, with the thread model selecting the deadline mechanism |
+| `volucer-php-ffi` — Rust wrapper | Implemented: `Engine`/`Handle`/`Thread`/`Request`/`Response`, stub mode without an SDK, and `Error::ThreadTaken` for the second attach an NTS engine must refuse |
 | `volucer-php-module` | Implemented: `volucer_php.so`/`.dll`, a nine-function C ABI over one engine, direct in-process requests, and the optional worker entry points |
 | `volucer-module` (loader) | Implemented in the Volucer repository, not here — see [Where the loader lives](#where-the-loader-lives) |
 | `volucer-module` (manifest, discovery, package verification) | Implemented in the Volucer repository: a package's self-description, and the check that what it describes is what it contains |
 | `volucer-plugin` | A re-export of those types, so this repository has one dependency to name rather than a second definition |
 | `embedded_language` backend | Implemented in the Volucer repository against this module, in both `per_request` and `worker` modes |
 | Package assembly (`--example package`) | Implemented: writes the manifest from the SDK and verifies the result |
-| `volucer-php-host` executable | Implemented: serves PHP over the language protocol, one process per worker, `--features host` |
+| `volucer-php-host` executable | Implemented: two modes. `--listen` serves PHP over the language protocol, one process per worker. `--serve` (Unix, NTS) boots once, `fork()`s a child per connection and speaks the worker protocol, so Volucer's existing `attach` backend supervises it. Both take `--features host`; `--serve` adds `serve` |
+| `--serve` fork-per-connection | **Implemented and measured**: one boot shared by every child, an inherited *enabled* OPcache, `PING` answered, one child per connection, and a real SAPI (so uploads work). 89% less resident memory for the same worker count is Volucer's own `attach` figure; throughput is unchanged and must not be claimed |
 | `dlmopen` multi-engine | **Measured and refused**: one engine per link map works, a second crashes in `php_module_startup` — see [the record](#why-multiple-embedded-php-engines-are-not-the-baseline-measured) |
 
 ## Crates
@@ -326,12 +335,17 @@ carries `/* #undef ZTS */` — and `php8.5-dev` provides headers and `phpize` fo
 tarball or a source build. `php -i | grep "PHP Extension Build"` showing `NTS` is the quickest way to
 identify one.
 
+This used to read as a dead end, and for the *module* it still is. For `volucer-php-host` it is the
+opposite: the distro's NTS headers are exactly what its extensions were compiled against, and a host
+process is single-threaded anyway. What is missing is only the embed library, which
+`--enable-embed=shared --disable-zts` supplies.
+
 ### Building one from source
 
-`scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared]` produces the `UnixDevel`
-layout and refuses to finish unless the result is ZTS, exports the embed entry points, and (for a
-static build) defines `_tsrm_ls_cache`. On a 12-core WSL2 host the static build takes about 3½
-minutes.
+`scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared] [zts|nts]` produces the
+`UnixDevel` layout and refuses to finish unless the engine exports the embed entry points and the
+thread model matches what was asked for — ZTS by default, and (for a static build) `_tsrm_ls_cache`
+defined. On a 12-core WSL2 host the static build takes about 3½ minutes.
 
 A **release tarball** needs no `bison` or `re2c` — it ships pre-generated `zend_language_parser.c`,
 `zend_language_scanner.c` and the ini parsers. Only a git checkout regenerates them. The distro
@@ -528,11 +542,67 @@ This is the structure [ePHPm's `ephpm-php` crate](https://github.com/ephpm/ephpm
 uses, and it is the one this plugin should follow. ePHPm is a reference, not a dependency: its KV,
 database, WebSocket and middleware subsystems are unrelated to what Volucer needs.
 
-### ZTS, not NTS
+### ZTS *or* NTS, and which artifact may have which
 
-The engine must be built with `--enable-zts` so each execution thread gets its own TSRM context. A
-non-thread-safe build compiles but serialises every request through one interpreter. The SDK above is
-ZTS; a hand-built engine must be too.
+The thread model follows the **artifact**, because it is a property of what the engine is loaded into
+rather than a preference:
+
+| Artifact | Threading | Why |
+|---|---|---|
+| `volucer_php` (the loadable module) | **ZTS only** | it serves several lanes at once, and a non-thread-safe engine has one executor and one set of SAPI globals. Two lanes would share them: a response that is occasionally another request's body, intermittently, under load |
+| `volucer-php-host` (the isolated process) | **either** | it runs one interpreter on one thread by construction, so NTS is not merely allowed — it is the useful choice, for the reason in the next section |
+
+Both are enforced rather than documented. `volucer-php-module/build.rs` refuses an NTS SDK, and
+`volucer-php-ffi/build.rs` refuses one unless the `host` feature is on. The loader independently
+refuses a module whose `vm_identity` reports `thread_safe = 0`, so a hand-built module cannot slip
+past a check that only reads the manifest.
+
+`vphp_thread_attach` is the runtime half of the same rule: on an NTS engine it returns
+`VPHP_THREAD_TAKEN` for any thread that did not start the engine, because `ZEND_TLS` collapses to
+plain `static` there and the shared `g_attached` flag would otherwise let a second thread attach
+successfully to an engine that cannot serve it. `tests/engine.rs` asserts the refusal, and it was
+verified by disabling the guard: the test then fails with exactly the message it is meant to produce.
+
+### Why NTS is worth having at all
+
+**Not for speed.** Measured, and the answer is nothing: 2.41 µs per request on an NTS engine against
+2.37 µs on a ZTS one built from the same tree with the same flags. A faster single thread was never
+the argument, and claiming it would be the mistake this README's benchmarks section already records
+once.
+
+Two real reasons, and the second is the one that matters most:
+
+- **Distributions ship NTS, and so do their extensions.** Ubuntu's and Debian's `php8.5-dev` gives
+  headers and `phpize` for building extensions against the *NTS* module API. A ZTS engine cannot load
+  any of them — the numbers differ, not just the name. An NTS engine can.
+- **A real SAPI.** The worker model documented in the PHP SDK cannot implement
+  `is_uploaded_file()`/`move_uploaded_file()`, because there is no SAPI and no
+  `rfc1867_uploaded_files`; the FFI workaround was measured and rejected as memory-corrupting. An
+  engine embedded in a process has a SAPI, so `$_FILES` behaves natively. NTS is what makes that
+  available without building a ZTS engine first.
+
+One thing an NTS build gets *simpler* rather than harder: the per-request deadline. Under ZTS the
+shim needs a monitor thread and a slot per lane, because PHP's `setitimer` is process-wide on some
+platforms and cannot describe concurrent requests. With one interpreter on one thread a process-wide
+timer is exactly right, so `vphp_arm_deadline` arms PHP's own and the whole monitor is compiled out.
+
+### Building an NTS SDK
+
+```sh
+# Unix: fourth argument selects the thread model
+scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13-nts shared nts
+
+# Windows: assemble from windows.php.net's NTS runtime + NTS devel pack
+./scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13-nts -Nts
+```
+
+Both refuse a mismatched pair in either direction — NTS headers over a TS engine *and* TS headers
+over an NTS engine — because the first desynchronises the TSRM cache and the second calls TSRM
+functions an NTS engine does not export. Both compile, so neither is caught by the linker.
+
+```sh
+PHP_SDK_PATH=~/php-sdk-8.5.13-nts cargo build -p volucer-php-ffi --features host --bin volucer-php-host
+```
 
 ## Testing
 
@@ -1333,6 +1403,138 @@ Two decisions worth stating rather than discovering:
 half Volucer uses, not a hand-written one, so what is proved is that the host answers *the frames this
 repository sends*. Verified by sabotage: removing `REQUEST_METHOD` from the `$_SERVER` entries fails
 the round-trip case with PHP's own warning in the message.
+
+### `--serve`: one boot, a child per connection, over the worker protocol
+
+The isolated host above is one engine serving one connection at a time. `--serve` is the other shape,
+and the one this plugin's NTS work exists for:
+
+```text
+volucer-php-host --serve --listen unix:/run/app/workers.sock --script /srv/app/index.php
+```
+
+It boots PHP **once**, binds a relay, and then `fork()`s one child per accepted connection. The child
+inherits the interpreter, the loaded modules and the OPcache segment copy-on-write, so N connections
+cost one boot and one code copy. It speaks the **worker protocol**, not the language protocol, and that
+is the deciding design choice:
+
+- Volucer already ships a tested client for the worker protocol, and `kind = "attach"` already spawns a
+  command, gates on a `HELLO`/`HELLO_ACK`, dials `workers` connections, recycles on `max_requests` and
+  rolls a successor against a predecessor. So there is **no new backend kind and no new supervisor**:
+
+  ```toml
+  [backends.app]
+  kind = "attach"
+  workers = 8
+  command = "volucer-php-host --serve"
+  ```
+
+  `attach` exports `VOLUCER_RELAY_SOCKET` and `--serve` reads it, so the relay path appears once in the
+  configuration rather than twice.
+
+What it is worth, and what it is not:
+
+- **Worth: memory and boot cost.** Volucer's own `attach` figures report **89% less resident memory for
+  the same 16 workers** than an executed pool, because fork shares the interpreter and preloaded code.
+  A child that recycled is replaced from the same warm master, so `max_requests` is cheap rather than a
+  re-boot.
+- **Worth: a real SAPI.** The engine keeps one, so `is_uploaded_file()`, `$_FILES` and `Content-Type`
+  charset handling are native. This is the one capability worker mode cannot offer, and it is the
+  strongest reason to choose this mode.
+- **Not worth: throughput.** NTS against ZTS measured 2.41 µs against 2.37 µs per request — no
+  difference, and ZTS nominally ahead. Do not claim speed.
+
+Five things a reader would otherwise have to rediscover, each of which is a failure that looks like
+something else:
+
+- **`opcache.enable_cli=1` is not optional here.** PHP ships it `0`, and an embed SAPI counts as `cli`
+  for that purpose. Without it the engine serves requests with OPcache enabled and *nothing cached*, so
+  every forked child compiles every script — the mode's whole benefit gone, with no error to notice. The
+  shim seeds it, and `the_engine_serves_with_opcache_enabled_and_caches_the_script_it_ran` pins it.
+- **`opcache.file_update_protection` makes a freshly written file uncacheable** for two seconds. A test
+  that writes a `.php` file and immediately runs it therefore observes an enabled OPcache that caches
+  nothing, which is a measurement artefact rather than a bug. The suite backdates its fixtures.
+- **The child must close the listening socket** and the master must close the accepted one. An inherited
+  listener keeps the relay reachable after the master exits, and a master-held copy keeps the connection
+  alive after the child does.
+- **A worker must answer `PING` if it advertises `answers_ping`.** A supervisor's keepalive cannot tell
+  silence from a dead peer, so a silent worker is retired at the first idle read — measured elsewhere as
+  96 children retired and 96 replacements in one idle minute.
+- **A response is one write, not four.** `write_frame` flushes per frame, which is right for a request
+  (the writer then waits for the answer) and wrong for an answer, where head, body, end and logs are all
+  known at once. Composing them into one buffer took the hop from 111 µs to 96 µs and throughput from
+  **8,331 to 9,710 rps** on `examples/hop_cost.rs`.
+
+`tests/serve.rs` runs the real binary and asserts the four facts that are easy to get wrong: a child
+really is a `fork()` of the master, it inherits an **enabled** OPcache, `PING` is answered and the
+connection survives it, and every connection reaches its own child. Verified by sabotage: disabling the
+adoption guard and the parent-pid check together changes nothing, which is the honest answer — `--serve`
+forks on the thread that booted the engine, so the child's inherited owner identity already matches.
+`adopt_after_fork` is what makes the mode work when a master forks on a *different* thread, and
+`adoption_is_refused_in_the_process_that_started_the_engine` covers the half a single process can reach.
+
+**Unix only.** Windows has no `fork()`, so it gets the honest alternative rather than a pretence: N
+`volucer-php-host --listen` processes, each dialling one slot. Same protocol, same supervisor, no shared
+boot — that is `worker`'s memory profile with a real SAPI, and it is a legitimate reason to choose it
+(uploads), not a reason to expect `attach`'s numbers.
+
+#### What the relay hop costs, and why Volucer does not fork itself
+
+The obvious alternative is for **Volucer to `fork()` itself** after accepting: the child inherits the
+client's socket, so there is no relay, no supervisor and no second process at all. That is strictly
+better on latency, and it is not what was built. The reason is measured rather than argued.
+
+`examples/hop_cost.rs` runs one engine in one process and executes the same request two ways —
+`Thread::execute` in-process, and through a forked child over a `socketpair` speaking the worker
+protocol — then prints a **socket floor**: a bare ping-pong on a `socketpair` with no PHP and no frames.
+On a WSL2 VM (which is the pessimistic case: this hypervisor's syscall cost is high):
+
+| | µs per request |
+|---|---:|
+| in-process (`Thread::execute`) | 7.3 |
+| over the relay | 103.0 |
+| **hop** | **95.7** |
+| socket floor (no PHP, no frames) | 32.9 |
+| …of which framing and the extra process hops | 62.8 |
+
+So the hop is **real but mostly not Volucer's**: a third of it is this VM's cost for one unix-socket
+round trip, which no design removes, and 63 µs was above that floor. Batching the response's four frames
+into one `write` (see `write_response`) took the hop from 111 µs to 96 µs — **+17% throughput for one
+`Vec` per response** — which is exactly the kind of win the `--serve` design can make *because* the
+framing is its own code.
+
+Why that still does not justify forking Volucer:
+
+- **Volucer cannot reach a safe fork point.** This master is verified single-threaded in its fork window
+  (`/proc/<pid>/task` → 1); Volucer at `accept` time is not. It holds a runtime with blocking-pool
+  threads, a thread per attached worker (each blocked on a read for the worker's whole life), observer
+  and watcher threads, and it may hold a `pool::LOCK` or an `lifecycle` spawner mutex. `fork()` from a
+  multithreaded process copies locks held by threads that do not exist in the child, and there is no
+  `pthread_atfork` discipline anywhere in the tree to make that safe. That is a class of bug that does
+  not fail a test suite.
+- **The child would inherit more than an engine.** Volucer's `Dispatcher`, its `Arc`'d `Backend`s —
+  including a live attach pool with connected sockets — and an inherited `Mutex`/`OnceLock` graph. The
+  child needs one engine and one socket and must own nothing else, which means the fork has to happen
+  in a process whose only job is to serve a connection. That process is `volucer-php-host`.
+- **The hop is a fixed cost per request, not a per-core cap, and Volucer's own saturation numbers say it
+  barely matters.** Measured on the 12-core rig: ePHPm `worker` (the hop, over a pipe) **151,735 rps**
+  against `embedded_language` (no hop at all) **155,468 rps** — **2.4%**. Latency and throughput are
+  different questions, and the one an operator buys hardware for is the second.
+- **The alternative Volucer already has is the module.** If the hop must go, `embedded_language` removes
+  it by loading the interpreter into Volucer's address space — the same trade `mod_php` makes, without
+  the fork.
+
+`--serve` is therefore the right answer for *process isolation with a real SAPI*, and `embedded_language`
+is the right answer for *no hop*. Forking Volucer would be the right answer for neither: it would take
+the module's unsafety (the interpreter and the server in one address space), add fork's unsafety (a
+multithreaded fork point), and keep the hop's cost in memory rather than in latency.
+
+**One honest caveat about that last table.** A `socketpair`-based measurement is deliberately the
+cheapest relay (no path, no bind, no `accept`) but it also has a *sleeping* client: one request in flight,
+so each round trip pays a full context switch. A pool with N connections in flight overlaps those waits,
+which is why the end-to-end number (2.4%) is far smaller than the per-request latency. Both are true, and
+the 2.4% is the one to size a deployment on.
+
 The hash is hand-written ([`install.rs`](crates/volucer-plugin/src/install.rs)) rather than a `sha2`
 dependency, which is a deliberate trade: the crate has no hashing dependency and this is its only use.
 A hand-written SHA-256 is worth nothing without published vectors, so the FIPS 180-4 ones are in the

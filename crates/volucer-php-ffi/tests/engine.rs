@@ -26,9 +26,183 @@ use volucer_php_ffi::{require_engine_or_skip, Engine, Error, Outcome, Request, R
 /// `OnceLock` is what makes "started exactly once, by exactly one thread" true even though the test
 /// harness runs these in parallel. Nothing here calls `Engine::stop`: the process is about to exit,
 /// and tearing the engine down while another test is mid-request is the very race being avoided.
+///
+/// **A non-thread-safe engine must be started by the thread that will serve, and that is never a
+/// test thread here.** A `#[test]` runs on a transient libtest thread, so an engine started from one
+/// would refuse the owner thread's attach — see [`serial_execute`]. Every NTS path therefore reaches
+/// the engine through the owner, which starts it.
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| Engine::start().expect("engine starts"))
+}
+
+/// Whether the linked engine can serve more than one thread.
+///
+/// **This decides how every case in this file reaches the interpreter**, and it is not a test-only
+/// distinction: a non-thread-safe engine has one executor and one set of SAPI globals, so exactly
+/// one thread may ever attach.
+///
+/// Read from the *build*, not from a started engine, because the answer is needed before deciding
+/// which thread starts it.
+fn engine_is_thread_safe() -> bool {
+    LINKED && Engine::is_thread_safe()
+}
+
+/// The engine, started on the thread that calls this.
+///
+/// Used only by the owner thread: `Engine::start` records the calling thread as the owner and that
+/// thread must stay alive for the engine's life, so calling this from a test thread would produce an
+/// engine no one can use on an NTS build.
+fn start_on_this_thread() -> Engine {
+    Engine::start().expect("engine starts")
+}
+
+/// One request's owned form, for the serialised path.
+///
+/// `Request` borrows the caller's strings and body; a job handed to the owner thread has to outlive
+/// the caller's stack frame, so it is copied into owned storage and rebuilt on the far side.
+struct OwnedRequest {
+    method: String,
+    uri: String,
+    query_string: String,
+    content_type: Option<String>,
+    cookie: Option<String>,
+    body: Vec<u8>,
+    server: Vec<(String, String)>,
+    timeout: Option<u64>,
+}
+
+impl OwnedRequest {
+    fn from(request: &Request<'_>) -> Self {
+        OwnedRequest {
+            method: request.method.to_string(),
+            uri: request.uri.to_string(),
+            query_string: request.query_string.to_string(),
+            content_type: request.content_type.map(str::to_string),
+            cookie: request.cookie.map(str::to_string),
+            body: request.body.to_vec(),
+            server: request
+                .server
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+            timeout: request.timeout,
+        }
+    }
+
+    /// Rebuild a borrowed request that lives as long as this value.
+    fn view(&self) -> Request<'_> {
+        Request {
+            method: &self.method,
+            uri: &self.uri,
+            query_string: &self.query_string,
+            content_type: self.content_type.as_deref(),
+            cookie: self.cookie.as_deref(),
+            body: &self.body,
+            server: self
+                .server
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect(),
+            timeout: self.timeout,
+        }
+    }
+}
+
+/// A job for the single owner thread of a non-thread-safe engine.
+enum SerialJob {
+    Execute {
+        script: PathBuf,
+        request: OwnedRequest,
+        reply: std::sync::mpsc::Sender<Result<Response, Error>>,
+    },
+}
+
+/// The owner thread's handle, published so a test can try to attach from another thread.
+///
+/// **Only an NTS build uses this.** On a ZTS build `engine()` is the handle source, because any
+/// thread may attach. On NTS the engine belongs to one thread, so a test that wants to prove the
+/// refusal has to ask the *same* engine — and calling `engine()` from the probe thread would try to
+/// start a second engine rather than attach to the first.
+fn owner_handle() -> Option<volucer_php_ffi::Handle> {
+    OWNER_HANDLE.get().copied()
+}
+
+/// Record the owner thread's handle, once the engine is running.
+fn publish_owner_handle(handle: volucer_php_ffi::Handle) {
+    let _ = OWNER_HANDLE.set(handle);
+}
+
+/// One slot for both sides of [`owner_handle`].
+static OWNER_HANDLE: OnceLock<volucer_php_ffi::Handle> = OnceLock::new();
+
+/// Run one request on whichever path this build's engine allows.
+///
+/// The single place that answers "attach here, or hand it to the owner thread", so a test states
+/// what it is proving rather than which threading model it happens to be built for.
+fn execute_on_engine(script: &Path, request: &Request<'_>) -> Result<Response, Error> {
+    if engine_is_thread_safe() {
+        let thread = engine().attach()?;
+        thread.execute(script, request)
+    } else {
+        serial_execute(script, request)
+    }
+}
+
+/// Send one request to the engine's single owner thread and wait for the answer.
+///
+/// **Why this exists.** A `#[test]` runs on a fresh libtest thread, and an NTS engine permits exactly
+/// one attached thread — the one that started it. That thread cannot be a test's, because the test
+/// returns and the thread is reused or destroyed. So a non-thread-safe build parks one dedicated
+/// owner thread for the life of the process and every request is funnelled through it, which is the
+/// same shape a real NTS host has: one process, one interpreter, one thread, requests in sequence.
+fn serial_execute(script: &Path, request: &Request<'_>) -> Result<Response, Error> {
+    use std::sync::mpsc::{channel, Sender};
+
+    static JOBS: OnceLock<Sender<SerialJob>> = OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (sender, receiver) = channel::<SerialJob>();
+        // The engine is started *on the owner thread*, so that thread is its owner. It then
+        // attaches once and serves every job in order — the production shape, not a test shortcut.
+        // A failure is reported through the channel per job, so one bad start does not wedge the
+        // static with a send-only sender and a dead thread.
+        std::thread::Builder::new()
+            .name("engine-owner".to_string())
+            .spawn(move || {
+                let engine = start_on_this_thread();
+                // Published so a test can try to attach from another thread and see the refusal.
+                publish_owner_handle(engine.handle());
+                let thread = match engine.attach() {
+                    Ok(thread) => thread,
+                    Err(err) => {
+                        for job in receiver {
+                            let SerialJob::Execute { reply, .. } = job;
+                            let _ = reply.send(Err(Error::Startup(err.to_string())));
+                        }
+                        return;
+                    }
+                };
+                for job in receiver {
+                    let SerialJob::Execute {
+                        script,
+                        request,
+                        reply,
+                    } = job;
+                    let _ = reply.send(thread.execute(&script, &request.view()));
+                }
+            })
+            .expect("spawn the engine owner thread");
+        sender
+    });
+
+    let (reply, answer) = channel();
+    jobs.send(SerialJob::Execute {
+        script: script.to_path_buf(),
+        request: OwnedRequest::from(request),
+        reply,
+    })
+    .expect("the owner thread is alive");
+    answer.recv().expect("the owner thread answers")
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -76,12 +250,8 @@ fn run(name: &str, source: &str) -> Option<Response> {
     }
 
     let script = write(&scratch(name), "index.php", source);
-    let thread = engine().attach().expect("thread attaches");
-    Some(
-        thread
-            .execute(&script, &get(&script))
-            .expect("request runs"),
-    )
+    let request = get(&script);
+    Some(execute_on_engine(&script, &request).expect("request runs"))
 }
 
 #[test]
@@ -288,7 +458,6 @@ echo json_encode([
 "#,
     );
 
-    let thread = engine().attach().expect("thread attaches");
     let request = Request {
         method: "POST",
         uri: "/index.php",
@@ -299,7 +468,12 @@ echo json_encode([
         server: vec![("REQUEST_METHOD", "POST"), ("X_CUSTOM", "custom-value")],
         timeout: None,
     };
-    let response = thread.execute(&script, &request).expect("request runs");
+    let response = if engine_is_thread_safe() {
+        let thread = engine().attach().expect("thread attaches");
+        thread.execute(&script, &request).expect("request runs")
+    } else {
+        serial_execute(&script, &request).expect("request runs")
+    };
     let body = String::from_utf8_lossy(&response.body).into_owned();
 
     assert!(body.contains(r#""method":"POST""#), "method: {body}");
@@ -324,10 +498,13 @@ fn a_request_on_one_thread_does_not_see_another_threads_state() {
         require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
-    assert!(
-        Engine::is_thread_safe(),
-        "an NTS engine cannot be used this way"
-    );
+    // **ZTS only.** The property is per-thread executor isolation, which a non-thread-safe engine
+    // does not have by definition — there is one executor, and that is the whole point of the other
+    // build. Returning rather than asserting because the case is legitimately unreachable on NTS,
+    // and a test that fails for "this build is the other one" teaches nothing.
+    if !engine_is_thread_safe() {
+        return;
+    }
 
     let script = write(
         &scratch("threads"),
@@ -394,7 +571,6 @@ while (true) { }
 "#,
     );
 
-    let thread = engine().attach().expect("thread attaches");
     let request = Request {
         method: "GET",
         uri: "/index.php",
@@ -405,7 +581,7 @@ while (true) { }
         server: vec![],
         timeout: Some(1),
     };
-    let response = thread.execute(&script, &request).expect("request runs");
+    let response = execute_on_engine(&script, &request).expect("request runs");
 
     assert_eq!(response.status, 500);
     assert_eq!(
@@ -448,6 +624,13 @@ fn a_thread_serves_another_request_afterwards() {
 fn a_deadline_fires_while_other_requests_are_running() {
     if !LINKED {
         require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+    // **ZTS only, by construction.** The property under test is that a deadline armed on one *lane*
+    // is not disarmed by a neighbour finishing on another — the macOS `setitimer` defect. A
+    // non-thread-safe engine has no second lane to be interfered with, so there is nothing here to
+    // prove on one; its deadline is a plain `zend_set_timeout` covered by the timeout cases above.
+    if !engine_is_thread_safe() {
         return;
     }
 
@@ -524,6 +707,10 @@ fn a_timeout_is_delivered_only_to_the_request_that_armed_it() {
         require_engine_or_skip("this build was made without PHP_SDK_PATH");
         return;
     }
+    // ZTS only: the defect is a process-wide timer delivering one lane's timeout to another lane.
+    if !engine_is_thread_safe() {
+        return;
+    }
 
     let slow = write(
         &scratch("timeout-owner"),
@@ -591,6 +778,71 @@ while (true) { }
 }
 
 #[test]
+fn a_second_thread_is_refused_by_a_non_thread_safe_engine() {
+    // **The rule this whole build exists to make checkable.** Without it, `ZEND_TLS` collapsing to
+    // plain `static` means a second attach silently shares one executor, one output buffer and one
+    // set of SAPI globals — responses that are occasionally another request's body, only under load.
+    // Verified by assertion rather than by documentation: the engine must *refuse*, and refuse with a
+    // code a host can act on.
+    if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+    if engine_is_thread_safe() {
+        // The mirror image: a ZTS engine must accept a second thread, or this guard would be
+        // hiding a refusal that belongs only to the other build.
+        let script = write(
+            &scratch("zts-second-thread"),
+            "index.php",
+            "<?php echo 'ok';",
+        );
+        let other = std::thread::spawn({
+            let script = script.clone();
+            move || {
+                let thread = engine()
+                    .attach()
+                    .expect("a ZTS engine accepts a second lane");
+                thread.execute(&script, &get(&script)).map(|r| r.status)
+            }
+        });
+        let _ = execute_on_engine(&script, &get(&script)).expect("the owner runs too");
+        assert_eq!(
+            other.join().expect("joins").expect("second lane runs"),
+            200,
+            "a ZTS engine must serve two lanes"
+        );
+        return;
+    }
+
+    // Make sure the engine exists, and exists on the thread that owns it.
+    let script = write(
+        &scratch("nts-second-thread"),
+        "index.php",
+        "<?php echo 'ok';",
+    );
+    let _ = execute_on_engine(&script, &get(&script)).expect("the owner runs");
+    let handle = owner_handle().expect("the owner thread published its handle");
+
+    // A different thread must be refused: this engine has one interpreter and this thread does not
+    // own it.
+    let (outcome, message) = std::thread::spawn(move || match handle.attach() {
+        Ok(_) => (true, String::new()),
+        Err(err) => (false, err.to_string()),
+    })
+    .join()
+    .expect("the probe thread joins");
+
+    assert!(
+        !outcome,
+        "a non-thread-safe engine must refuse a second thread, not share its executor with it"
+    );
+    assert!(
+        message.contains("not thread safe"),
+        "the refusal must name the reason so a host can act on it, got {message:?}"
+    );
+}
+
+#[test]
 fn a_second_engine_is_refused() {
     if !LINKED {
         require_engine_or_skip("this build was made without PHP_SDK_PATH");
@@ -598,7 +850,13 @@ fn a_second_engine_is_refused() {
     }
     // Force the shared engine to exist first, so this is the real check rather than a race with
     // another test's one-time initialisation.
-    let _ = engine();
+    //
+    // **Through a request, not through `engine()`.** On an NTS build `engine()` would start the
+    // engine on *this* test thread, which then becomes the only thread that may ever attach — every
+    // later test in the binary would fail with `ThreadTaken`. A request goes through the owner
+    // thread, which is where an NTS engine must live.
+    let script = write(&scratch("second-engine"), "index.php", "<?php echo 'ok';");
+    let _ = execute_on_engine(&script, &get(&script)).expect("the shared engine is running");
     let second = Engine::start();
     assert!(
         matches!(second, Err(Error::Startup(_)) | Err(Error::AlreadyStarted)),

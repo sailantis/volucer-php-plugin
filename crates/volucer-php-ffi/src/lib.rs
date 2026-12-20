@@ -44,6 +44,8 @@ use std::sync::{Mutex, OnceLock};
 /// is the one combination that cannot work.
 #[cfg(feature = "host")]
 pub mod host;
+#[cfg(all(unix, feature = "serve"))]
+pub mod serve;
 
 /// Whether the C shim and a PHP engine are linked into this build.
 pub const LINKED: bool = cfg!(php_linked);
@@ -246,6 +248,17 @@ pub enum Error {
     #[error("this thread is not attached to the PHP engine")]
     NotAttached,
 
+    /// A second thread asked to attach to a non-thread-safe engine.
+    ///
+    /// An NTS engine has one interpreter and one set of globals, so a second lane cannot be given
+    /// its own executor — it would share the first one's. This is reported rather than silently
+    /// accepted because the failure it replaces is intermittent response corruption.
+    #[error(
+        "this PHP engine is not thread safe and already has its one thread; build PHP with \
+         --enable-zts to serve concurrent lanes, or run one process per lane"
+    )]
+    ThreadTaken,
+
     /// A string contained an interior NUL byte.
     #[error("{0} contains a NUL byte")]
     BadString(&'static str),
@@ -283,6 +296,9 @@ mod rc {
     pub const NO_ENGINE: std::os::raw::c_int = -5;
     pub const NOT_ATTACHED: std::os::raw::c_int = -6;
     pub const NO_REQUEST: std::os::raw::c_int = -7;
+    /// A second thread asked to attach to a non-thread-safe engine. See
+    /// [`Error::ThreadTaken`](super::Error::ThreadTaken).
+    pub const THREAD_TAKEN: std::os::raw::c_int = -8;
 }
 
 /// The C shim, when PHP is linked into this build.
@@ -315,6 +331,8 @@ mod ffi {
 
         #[link_name = "vphp_thread_attach"]
         pub fn thread_attach() -> c_int;
+        #[link_name = "vphp_adopt_after_fork"]
+        pub fn adopt_after_fork() -> c_int;
         #[link_name = "vphp_thread_detach"]
         pub fn thread_detach();
 
@@ -389,6 +407,9 @@ mod stub {
         -1
     }
     pub extern "C" fn thread_attach() -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn adopt_after_fork() -> c_int {
         rc::NO_ENGINE
     }
     pub extern "C" fn thread_detach() {}
@@ -484,6 +505,7 @@ mod shim {
         set_ini_entries(ini: *const c_char) -> c_int,
         ini_set(name: *const c_char, value: *const c_char, stage: c_int) -> c_int,
         thread_attach() -> c_int,
+        adopt_after_fork() -> c_int,
         thread_detach(),
         request_begin(info: *const RawRequestInfo) -> c_int,
         request_execute(filename: *const c_char) -> c_int,
@@ -536,6 +558,15 @@ mod shim {
             "0.0.0 (stub)".to_string()
         }
     }
+
+    /// The calling thread never attached to the engine.
+    pub const NOT_ATTACHED: c_int = super::rc::NOT_ATTACHED;
+
+    /// A second thread asked to attach to a non-thread-safe engine.
+    ///
+    /// Re-exported so [`Handle::attach`] can name it without reaching into `rc`, and so a test can
+    /// assert the specific code rather than "some failure".
+    pub const VPHP_THREAD_TAKEN: c_int = super::rc::THREAD_TAKEN;
 
     /// Why the last start failed, or the stub explanation.
     pub fn last_error() -> String {
@@ -1004,6 +1035,9 @@ impl Handle {
                 _not_send: PhantomData,
             }),
             _ if !LINKED => Err(Error::NoEngine),
+            // A distinct error rather than `Startup`, because a host's correct response to this is
+            // configuration (use a ZTS engine, or one process per lane), not a retry or a restart.
+            shim::VPHP_THREAD_TAKEN => Err(Error::ThreadTaken),
             _ => Err(Error::Startup(shim::last_error())),
         }
     }
@@ -1088,6 +1122,102 @@ pub fn execute_attached(
 /// [`execute_attached`] repeatedly. Idempotent, and a no-op on a thread that never attached.
 pub fn detach_current_thread() {
     shim::thread_detach();
+}
+
+/// Why a forking host cannot use a thread-safe engine, as the message an operator gets.
+///
+/// # Why a predicate rather than a check in place
+///
+/// The refusal is a decision about *two* facts — the engine's thread model and the fact that a
+/// process was forked — and it is the one rule of the fork-per-connection mode that a wrong answer
+/// destroys rather than degrades. A forked ZTS child inherits TSRM's thread table, whose mutexes may
+/// be held by threads that do not exist in the child, so it can deadlock in `ts_resource()` before it
+/// serves anything, or corrupt the inherited globals. Neither looks like a configuration error.
+///
+/// Returning a `Result` from an always-compiled function is what makes that checkable **on every
+/// platform**, including Windows, where the fork mode itself does not exist. A message inlined at a
+/// call site inside `#[cfg(unix)]` would be asserted by nothing on the platform that cannot run it,
+/// and an untested refusal is how a guard silently stops guarding.
+///
+/// # Errors
+///
+/// `Err` with an actionable message when `thread_safe` is true.
+pub fn fork_requires_nts(thread_safe: bool) -> Result<(), String> {
+    if !thread_safe {
+        return Ok(());
+    }
+    Err(
+        "this mode requires an NTS engine: a forked thread-safe child inherits TSRM's thread table, \
+         whose locks may be held by threads the child does not have, so it can deadlock before it \
+         serves anything. Build the engine with --disable-zts, or use the language-protocol host \
+         for a ZTS engine"
+            .to_string(),
+    )
+}
+
+/// Why the fork-per-connection mode is unavailable, or `None` when this build has it.
+///
+/// The binary's own refusal and this answer come from the same place, so a test can check the two
+/// platform-dependent causes — a non-Unix target, and a Unix target built without the feature —
+/// without running a binary that cannot start.
+#[must_use]
+pub fn serve_unavailable_reason_for_test() -> Option<String> {
+    if cfg!(all(unix, feature = "serve")) {
+        None
+    } else if cfg!(not(unix)) {
+        Some(
+            "--serve is not available in this build: it needs Unix, for fork(). Use --listen for \
+             the language-protocol host."
+                .to_string(),
+        )
+    } else {
+        Some(
+            "--serve is not available in this build: it was compiled without the `serve` feature. \
+             Use --listen, or build with `--features host,serve`."
+                .to_string(),
+        )
+    }
+}
+
+/// Adopt an engine this process inherited through `fork()`.
+///
+/// Call it in the **child**, once, before [`Handle::attach`] or any request.
+///
+/// # When it is required, stated precisely
+///
+/// The engine records ownership two ways: the thread identity that may attach (NTS), and the per-lane
+/// state of whatever request was in flight. Which of those a child inherits correctly depends on
+/// **which thread forked**:
+///
+/// - **Forked on the engine's own thread** — the arrangement `--serve` uses, where the master boots
+///   PHP on the thread that accepts — the child's thread has the same identity, and nothing is
+///   half-finished at that moment. Serving without this call therefore works, and that is measured,
+///   not assumed: this repository's own `serve` suite passes with adoption removed.
+/// - **Forked on any other thread** — a master that accepts on one thread while another booted the
+///   engine, or a `fork()` taken while a request is in flight — the child's thread is not the owner,
+///   so `Engine::attach` fails with [`Error::ThreadTaken`] and nothing can serve at all.
+///
+/// So this is not a formality to satisfy a guard; it is what makes the mode independent of *which*
+/// thread happened to fork. It also discards the inherited output buffers, which a child forked
+/// mid-request would otherwise append its first response to.
+///
+/// # NTS only
+///
+/// A ZTS engine is refused. The child inherits TSRM's thread table, whose mutexes may be held by
+/// threads that do not exist in the child, and a ZTS engine does not need `fork()` in the first place:
+/// it already serves concurrent lanes in one process. Refusing is the honest answer, and
+/// [`Engine::is_thread_safe`] is how a host decides which mode it is in.
+///
+/// # Errors
+///
+/// [`Error::NoEngine`] when nothing is running, [`Error::Startup`] in the parent process, on a
+/// platform without `fork()`, or under ZTS. The message says which.
+pub fn adopt_after_fork() -> Result<(), Error> {
+    match shim::adopt_after_fork() {
+        rc::OK => Ok(()),
+        rc::NO_ENGINE => Err(Error::NoEngine),
+        _ => Err(Error::Startup(shim::last_error())),
+    }
 }
 
 // ---------------------------------------------------------------------------

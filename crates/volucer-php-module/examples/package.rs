@@ -135,6 +135,10 @@ fn run() -> Result<(), String> {
         )
     })?;
     let target = target_triple();
+    // **The thread model is a fact about the artifact, so it is emitted rather than assumed.** A
+    // module is only legal on a ZTS engine, and saying so in the package is what lets an operator (and
+    // `verify`) compare the claim against the binary instead of trusting the directory's name.
+    let threading = sdk.thread_safety.as_str();
     let manifest = format!(
         r#"# Written by `cargo run -p volucer-php-module --example package`.
 # Nothing here is hand-written: the version and the module API come from the headers the module was
@@ -146,6 +150,7 @@ language = "php"
 plugin = "volucer-php"
 runtime = "{runtime}"
 target = "{target}"
+threading = "{threading}"
 
 module = "{module}"
 php_api = {zend_api}

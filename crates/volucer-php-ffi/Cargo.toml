@@ -12,6 +12,10 @@ build = "build.rs"
 # The isolated host: a TCP listener speaking the language protocol. Off by default because it is the
 # fallback path -- a direct-module deployment has no reason to link a listener.
 host = ["dep:volucer-language-protocol"]
+# `--serve`: boot the engine once, then fork a child per connection and speak the worker protocol.
+# Unix only, because it needs `fork()` and a child that inherits the accepted socket. Implies nothing
+# about `host` -- the two are alternative front-ends to the same engine.
+serve = ["dep:volucer-worker"]
 
 [[bin]]
 # Declared with the feature it needs, so `cargo build` without it neither builds nor attempts to
@@ -23,7 +27,17 @@ required-features = ["host"]
 [dependencies]
 thiserror.workspace = true
 volucer-language-protocol = { workspace = true, optional = true }
+volucer-worker = { workspace = true, optional = true }
 
 [build-dependencies]
 volucer-php-sdk = { version = "0.1.0", path = "../volucer-php-sdk" }
 cc = "1"
+
+[dev-dependencies]
+# The `--serve` suite drives the worker protocol with the same codec `--serve` writes frames with, so
+# a divergence between the two implementations is a compile error rather than a test that passes on
+# the worker's side and fails at a client's first request.
+volucer-worker.workspace = true
+serde_json.workspace = true
+# Named by the `hop_cost` example's encode bound, which has to spell the trait it requires.
+serde.workspace = true

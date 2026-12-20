@@ -128,6 +128,31 @@ ZEND_TLS size_t g_server_count;
 
 /* ---------------------------------------------------------------- process */
 
+/* **Which thread owns the engine, as a comparable number.**
+ *
+ * Only an NTS build needs this, and it needs it for one decision: whether the thread asking to
+ * attach is the one that started the engine. `g_engine_thread` cannot answer it — under NTS
+ * `ZEND_TLS` is plain `static`, so that flag says "the engine thread exists" rather than "you are
+ * the engine thread". Comparing it from another thread therefore reported success and let two
+ * threads share one interpreter, which is precisely the corruption the refusal exists to prevent.
+ * Measured: the guard passed for a second thread and the suite died of an access violation.
+ *
+ * The value is opaque and only ever compared for equality with itself. */
+#ifdef ZTS
+/* Not needed: TSRM gives each thread its own globals, so there is nothing to compare. */
+#elif defined(_WIN32)
+static unsigned long g_engine_owner_thread;
+static unsigned long vphp_thread_identity(void) { return GetCurrentThreadId(); }
+#else
+/* `<pthread.h>` rather than assuming it: PHP's own headers pull it in on Linux, so an implicit
+ * declaration here was invisible — measured as `conflicting types for 'pthread_self'` the first time
+ * this file was compiled on Linux, because the implicit `int()` the C89 rule invents disagrees with
+ * the real `pthread_t(void)`. Windows never saw it, since that arm uses `GetCurrentThreadId`. */
+#include <pthread.h>
+static unsigned long g_engine_owner_thread;
+static unsigned long vphp_thread_identity(void) { return (unsigned long)pthread_self(); }
+#endif
+
 static int g_engine_running;
 /* 1 on the thread that called vphp_engine_start(). That thread stays registered
  * with TSRM for the life of the engine, because php_module_shutdown() runs every
@@ -138,6 +163,37 @@ static int g_engine_running;
  * TLS key by then, so nothing from the previous engine is still valid. */
 ZEND_TLS int g_engine_thread;
 static vphp_log_sink g_log_sink;
+
+/* Set in a child that inherited a booted engine through `fork()`.
+ *
+ * Under NTS this is the whole point of the arrangement: the child runs on the thread it was forked
+ * on, which `vphp_thread_identity()` reports as *different* from the parent's thread, so the
+ * attach guard would refuse the very thread that has to serve the child's connections.
+ * `vphp_adopt_after_fork()` re-records the owner so the guard stays meaningful (one thread) instead
+ * of becoming a refusal of the only thread there is.
+ *
+ * Under ZTS it exists for a different reason, and the reason is a real hazard rather than a
+ * convenience: TSRM's thread table is a linked list with a mutex, and a child inherited that table
+ * with every other thread's globals pointing at memory only the *parent* process still owns. So an
+ * inherited child refuses `vphp_thread_attach()`, and adoption is the only way in. It registers the
+ * child's one thread afresh and then serves on it, which keeps "one thread holds the engine" true
+ * for a child exactly as it is true for a parent.
+ *
+ * Cleared by `vphp_engine_stop()`, so a child that stops its engine cannot be mistaken for an
+ * inherited one by anything that runs afterwards. */
+static int g_engine_inherited;
+/* The pid that adopted the engine, compared on every inherited attach.
+ *
+ * A `fork()` that happens *inside* a child hands the grandchild this flag too, and the grandchild
+ * has to adopt again -- TSRM's fresh registration was the child's, not the grandchild's. Storing
+ * the adopter's pid rather than a boolean is what distinguishes the two. */
+static long g_engine_adopter_pid;
+/* The pid that started the engine, so `vphp_adopt_after_fork()` can tell a child from the parent.
+ *
+ * A pid is reused after a process exits, and that is deliberately not guarded against: the compare
+ * only decides whether adoption is refused, so a stale value can refuse a legitimate child (loud)
+ * but cannot accept a parent (silent). The other order is the one that would corrupt. */
+static long g_engine_parent_pid;
 static char g_last_error[512];
 
 /* Lines PHP produced OUTSIDE any request: module startup, a shared extension
@@ -277,6 +333,20 @@ static void vphp_unlock_engine(void) { pthread_mutex_unlock(&g_engine_lock); }
  */
 #define VPHP_MAX_ENGINE_THREADS 256
 
+/* **The deadline machinery exists because ZTS makes PHP's own timer unusable, and it is
+ * compiled out entirely for an NTS engine.** Under ZTS each request runs on its own thread,
+ * so a per-request deadline has to be delivered to *that* thread: `zend_set_timeout()` is
+ * per-thread on Linux/FreeBSD and process-wide (`setitimer`) everywhere else, and a
+ * process-wide timer cannot describe concurrent requests. Hence a monitor thread and a slot
+ * per lane.
+ *
+ * Under NTS there is exactly one interpreter and one thread, so a process-wide timer is not a
+ * limitation — it is precisely the right mechanism, and PHP's own is used instead (see
+ * `vphp_arm_deadline`). Compiling the monitor out has two benefits: no extra thread per
+ * process, and no slot table whose `eg` pointers would have to survive a `fork()`.
+ *
+ * The type and table stay declared under both models because `fork()` shares nothing but the
+ * address space and a reader should not have to know which build they are reading. */
 typedef struct {
     /* The thread's executor globals, captured at attach. NULL for a free slot. */
     zend_executor_globals *eg;
@@ -284,6 +354,14 @@ typedef struct {
     zend_long deadline_ms;
 } vphp_deadline_slot;
 
+#ifndef ZTS
+/* One slot, never used: an NTS engine arms PHP's own timer. Kept so the rest of this file can
+ * name the same symbols under both models rather than growing a second set of #ifdefs at every
+ * call site. */
+static int vphp_nts_deadline_slot = -1;   /* always -1: no slot under NTS */
+#endif
+
+#ifdef ZTS
 /* Guarded by g_engine_lock. A fixed table bounded by VPHP_MAX_ENGINE_THREADS is
  * enough because an engine thread is a lane, and a pool larger than that is not a
  * deployment this shim serves. Overflow is refused at attach rather than silently
@@ -292,6 +370,7 @@ static vphp_deadline_slot g_deadline_slots[VPHP_MAX_ENGINE_THREADS];
 ZEND_TLS int g_deadline_slot = -1;   /* this thread's slot, or -1 */
 static int g_monitor_running;
 static int g_monitor_started;
+#endif
 
 #if defined(_WIN32)
 static CONDITION_VARIABLE g_deadline_cv = CONDITION_VARIABLE_INIT;
@@ -303,15 +382,9 @@ static zend_long vphp_now_ms(void) {
     return (zend_long)GetTickCount64();
 }
 
-/* Sleep until `wake_at` or until any deadline is published. Caller holds nothing. */
-static void vphp_deadline_wait(zend_long wake_at) {
-    vphp_lock_engine();
-    zend_long now = vphp_now_ms();
-    DWORD millis = wake_at > now ? (DWORD)(wake_at - now) : 0;
-    SleepConditionVariableSRW(&g_deadline_cv, &g_engine_lock, millis, 0);
-    vphp_unlock_engine();
-}
-#else
+/* Sleep until `wake_at` or until any deadline is published. Defined under ZTS below, where the
+ * monitor exists; an NTS build has no monitor to wake. */
+#else   /* !_WIN32 */
 #include <errno.h>
 static pthread_cond_t g_deadline_cv = PTHREAD_COND_INITIALIZER;
 
@@ -324,12 +397,21 @@ static zend_long vphp_now_ms(void) {
     }
     return (zend_long)ts.tv_sec * 1000 + (zend_long)(ts.tv_nsec / 1000000);
 }
+#endif  /* _WIN32 */
 
+#ifdef ZTS
 
 /* Sleep until `wake_at` or until any deadline is published. A spurious wakeup costs
  * one extra pass over the table, which is why the loop condition is the clock rather
  * than a generation counter. */
 static void vphp_deadline_wait(zend_long wake_at) {
+#if defined(_WIN32)
+    vphp_lock_engine();
+    zend_long now = vphp_now_ms();
+    DWORD millis = wake_at > now ? (DWORD)(wake_at - now) : 0;
+    SleepConditionVariableSRW(&g_deadline_cv, &g_engine_lock, millis, 0);
+    vphp_unlock_engine();
+#else
     for (;;) {
         vphp_lock_engine();
         zend_long now = vphp_now_ms();
@@ -355,8 +437,8 @@ static void vphp_deadline_wait(zend_long wake_at) {
         pthread_cond_timedwait(&g_deadline_cv, &g_engine_lock, &ts);
         vphp_unlock_engine();
     }
-}
 #endif
+}
 
 /* Wake the monitor because the table changed. */
 static void vphp_deadline_poke(void) {
@@ -368,6 +450,18 @@ static void vphp_deadline_poke(void) {
 #endif
     vphp_unlock_engine();
 }
+
+#else   /* !ZTS */
+
+/* Nothing to wait for and nothing to poke: an NTS engine has one thread and arms PHP's own
+ * timer, so no monitor exists. The two functions the rest of the file calls are kept, so a
+ * deadline on an NTS build is a `zend_set_timeout()` rather than a special case at each call
+ * site. */
+#define vphp_deadline_poke()   ((void)0)
+
+#endif  /* ZTS */
+
+#ifdef ZTS
 
 /* The monitor: the nearest deadline, then interrupt every thread whose deadline has
  * passed. Repeats until nothing is armed. */
@@ -443,6 +537,8 @@ static void vphp_start_monitor(void) {
 }
 #endif
 
+#endif  /* ZTS */
+
 /* Take this thread's slot. Called from vphp_thread_attach(), after ts_resource() so
  * that the globals pointer is this thread's own copy. Returns 0 on success.
  *
@@ -454,8 +550,17 @@ static void vphp_start_monitor(void) {
  * `vphp_thread_attach()` must register before this reads `&EG()`.
  * This was a real bug: a restart left the old thread's slot armed, and the monitor wrote
  * into a freed `zend_executor_globals`. It showed up as an intermittent macOS crash in a
- * sibling test, which is what a stale pointer looks like from the outside. */
+ * sibling test, which is what a stale pointer looks like from the outside.
+ *
+ * **Under NTS this always fails, deliberately.** There is exactly one executor, so there is
+ * nowhere for a second lane's deadline to be recorded — and, more importantly, there is
+ * nowhere for its *request state* to go either. Returning -1 here is what turns
+ * `Engine::attach()` on a second thread into an error instead of the silent corruption
+ * described at the top of this file. */
 static int vphp_deadline_register(void) {
+#ifndef ZTS
+    return -1;
+#else
     /* `ZEND_MODULE_GLOBALS_BULK(executor)` is how PHP's own Windows timer callback
      * obtains another thread's executor globals (main/zend_execute_API.c, tq_timer_cb).
      * `&EG()` cannot be used: EG is a function-like macro that needs a member name. */
@@ -484,12 +589,14 @@ static int vphp_deadline_register(void) {
     vphp_unlock_engine();
     g_deadline_slot = slot;
     return slot < 0 ? -1 : 0;
+#endif
 }
 
 /* Give the slot back. Called from vphp_thread_detach(), and from vphp_engine_stop() for
  * the engine thread; it must disarm first, because a stale pointer to freed globals
  * would be written by the monitor. Idempotent, which the stop path relies on. */
 static void vphp_deadline_unregister(void) {
+#ifdef ZTS
     if (g_deadline_slot < 0) {
         return;
     }
@@ -498,12 +605,14 @@ static void vphp_deadline_unregister(void) {
     g_deadline_slots[g_deadline_slot].deadline_ms = 0;
     vphp_unlock_engine();
     g_deadline_slot = -1;
+#endif
 }
 
 /* Drop every slot. Called from vphp_engine_stop(): after `php_module_shutdown()` has
  * released the TSRM table, no slot in the process points at anything that still exists,
  * including any lane whose `Thread` token is still alive in the host. */
 static void vphp_deadline_release_all(void) {
+#ifdef ZTS
     vphp_lock_engine();
     for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
         g_deadline_slots[i].eg = NULL;
@@ -511,6 +620,7 @@ static void vphp_deadline_release_all(void) {
     }
     vphp_unlock_engine();
     g_deadline_slot = -1;
+#endif
 }
 
 /* Neutralise PHP's own execution timer on this thread.
@@ -522,7 +632,11 @@ static void vphp_deadline_release_all(void) {
  * Why this is needed at all: `php_request_startup()` and `php_execute_script()` both arm the timer
  * from `INI_INT("max_execution_time")`. Seeding the directive with 0 makes those arms zero-length,
  * but a host's own `php.ini` may carry a non-zero value, and the INI handler re-arms on any
- * modification. So the shim disarms rather than merely not arming. */
+ * modification. So the shim disarms rather than merely not arming.
+ *
+ * **Under NTS this is not called for a deadline, and that is the whole difference.** One
+ * interpreter on one thread means PHP's process-wide timer *is* per-request, so
+ * `vphp_arm_deadline` arms it below instead of routing through the monitor. */
 static void vphp_disarm_php_timer(void) {
     zend_try {
         zend_unset_timeout();
@@ -532,10 +646,18 @@ static void vphp_disarm_php_timer(void) {
 
 /* Arm, re-arm, or (seconds == 0) disarm this thread's deadline.
  *
- * Replaces every zend_set_timeout()/zend_unset_timeout() on a request path: PHP's own
- * timers are process-wide here, and its INI handler would otherwise disarm this
- * thread's deadline from another one. */
+ * **Two implementations, because the mechanism follows the threading model.**
+ *
+ * Under ZTS this records a deadline the monitor delivers: PHP's own timers are process-wide
+ * on some platforms and per-thread on others, so a neighbouring request finishing could
+ * cancel this one's deadline. See the note above the slot table.
+ *
+ * Under NTS there is one interpreter on one thread, so PHP's own timer is exactly right and
+ * is used directly. That also means a deadline fires with PHP's own message, its own
+ * `zend_timeout()` and its own bailout, with no monitor thread to start and no slot to keep.
+ * This is the one place an NTS build is *simpler* rather than merely permitted. */
 static void vphp_arm_deadline(zend_long seconds) {
+#ifdef ZTS
     if (g_deadline_slot < 0) {
         return;
     }
@@ -546,6 +668,19 @@ static void vphp_arm_deadline(zend_long seconds) {
     if (seconds > 0) {
         vphp_deadline_poke();
     }
+#else
+    /* `zend_set_timeout` and `zend_unset_timeout` are only declared by the engine when it
+     * was built with timer support, so the calls are guarded the way PHP's own callers
+     * guard them. Without the feature there is no deadline to arm, which the host reports
+     * as a missing capability rather than as a working timeout. */
+    if (seconds > 0) {
+        zend_try {
+            zend_set_timeout(seconds, 1);
+        } zend_end_try();
+    } else {
+        vphp_disarm_php_timer();
+    }
+#endif
 }
 
 
@@ -586,6 +721,18 @@ static const char *const VPHP_INI_DEFAULTS =
     "log_errors=1\n"
     "display_startup_errors=0\n"
     "html_errors=0\n"
+/* **`opcache.enable_cli=1` is what makes a boot shared by the forked children.**
+*
+* The embed SAPI is a `cli`-family SAPI as far as OPcache is concerned, and PHP ships
+* `opcache.enable_cli=0`, so without this the engine's OPcache is disabled unless the host
+* declares `zend_extension=opcache` *and* enables it. The consequence for `--serve` is that
+* each forked child would compile every script itself, which is exactly the boot cost the
+* mode exists to avoid.
+*
+* Harmless everywhere else: a host that does not load OPcache has nothing to enable, and one
+* that loads it and writes its own line still overrides this, because the defaults come
+* first. */
+"opcache.enable_cli=1\n"
     /* **PHP's own execution timer must never be armed, so this starts at 0.**
      *
      * `vphp_request_begin` writes `max_execution_time` per request to publish the request's
@@ -1332,6 +1479,20 @@ static int engine_start_locked(void) {
 
     g_engine_running = 1;
     g_engine_thread = 1;
+#ifdef ZTS
+#else
+    /* Recorded here, once, on the thread that started the engine: it is the only thread an NTS
+     * engine will ever accept. */
+    g_engine_owner_thread = vphp_thread_identity();
+#endif
+#ifndef _WIN32
+    /* Which process started the engine, so `vphp_adopt_after_fork()` can refuse the parent. Set
+     * after a successful startup rather than before, so a failed start leaves no pid claiming an
+     * engine that does not exist. */
+    g_engine_parent_pid = (long)getpid();
+    g_engine_adopter_pid = 0;
+#endif
+    g_engine_inherited = 0;
     g_attached = 1;
 
     /* install_exit_observer() needs an object store, and an object store only
@@ -1447,6 +1608,14 @@ VPHP_API void vphp_engine_stop(void) {
      * crash inside an otherwise unrelated test: a stale pointer is only visible when something
      * happens to be armed. */
     g_engine_thread = 0;
+#ifndef ZTS
+    g_engine_owner_thread = 0;
+#endif
+    /* Any child forked from this engine inherited the engine as its own, so it must not try to
+     * hand it back to whoever forked it. Cleared here as well as in `vphp_adopt_after_fork()`,
+     * because a fork taken *after* a stop would otherwise let the child believe it still has a
+     * parent to skip on the way down. */
+    g_engine_inherited = 0;
     g_attached = 0;
     vphp_deadline_release_all();
 
@@ -1506,29 +1675,77 @@ VPHP_API int vphp_thread_attach(void) {
     if (!g_engine_running) {
         return VPHP_NO_ENGINE;
     }
+#ifndef _WIN32
+    /* A child forked from a booted engine must adopt before it serves anything, and this is where
+     * that is enforced rather than documented.
+     *
+     * The reason differs by model but the refusal is the same. Under NTS the child's thread has its
+     * own identity, so without adoption the guard below would refuse the only thread the process
+     * has. Under ZTS the child inherited a thread table describing threads it does not own, which
+     * adoption cannot repair -- so `vphp_adopt_after_fork()` refuses there and this refuses here,
+     * both naming the model.
+     *
+     * Checked by pid rather than by a flag so a *grand*child also has to adopt: `fork()` inside a
+     * child copies the flag, but the TSRM registration (or the NTS owner identity) adoption installs
+     * belonged to the child. */
+    if (g_engine_inherited && (long)getpid() != g_engine_adopter_pid) {
+        set_last_error(
+            "this process was forked from one with a running PHP engine and has not adopted it; "
+            "call vphp_adopt_after_fork() in the child before attaching a thread");
+        return VPHP_STARTUP_FAILED;
+    }
+#endif
     if (g_attached) {
         /* Already attached in this engine's lifetime. The engine thread reaches here because
          * `engine_start_locked()` sets `g_attached` itself, and it may still hold a slot from this
          * engine -- vphp_deadline_release_all() clears that at stop, so a second call re-registers
          * on the new engine and an ordinary repeat does nothing. */
-        if (g_deadline_slot < 0) {
-            if (vphp_deadline_register() != 0) {
-                set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
-                return VPHP_STARTUP_FAILED;
+        if (vphp_deadline_register() != 0) {
+            /* **Under NTS this branch is the whole safety rule, and it used to report success.**
+             * `g_attached` is not thread-local in an NTS build (`ZEND_TLS` is plain `static`), so
+             * a second thread arrives here seeing the *first* thread's `1`. Returning VPHP_OK
+             * would hand back a lane that shares one executor, one output buffer and one set of
+             * `SG()` values with every other lane -- responses that are occasionally another
+             * request's body, intermittently, under load. There is no second TSRM slot to take and
+             * no second interpreter to give it, so the honest answer is that this engine cannot
+             * serve two threads. Refusing here is what turns that into a startup error a host can
+             * report instead of a corruption it cannot.
+             *
+             * `g_engine_thread` is the one exception and it is not a loophole: it is set only by
+             * `engine_start_locked()` on the thread that started the engine, which is the thread
+             * that legitimately owns the only interpreter. Every real NTS host attaches from
+             * exactly that thread, so refusing it would refuse every legitimate use. */
+#ifndef ZTS
+            if (!g_engine_thread || vphp_thread_identity() != g_engine_owner_thread) {
+                set_last_error(
+                    "a non-thread-safe PHP engine serves exactly one thread, and this one is "
+                    "already attached; build the engine with --enable-zts to serve concurrent "
+                    "lanes, or run one process per lane");
+                return VPHP_THREAD_TAKEN;
             }
+#else
+            if (g_deadline_slot < 0) {
+                if (vphp_deadline_register() != 0) {
+                    set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
+                    return VPHP_STARTUP_FAILED;
+                }
+            }
+#endif
         }
         return VPHP_OK;
     }
     /* The engine thread was registered by php_tsrm_startup(); calling
      * ts_resource() again is harmless but redundant. */
     if (g_engine_thread) {
-        /* The engine thread serves no request, but it needs a slot anyway so that a deadline
-         * armed on it is never mistaken for another thread's, and so the monitor's table has an
-         * entry to clear at shutdown. */
+        /* The engine thread serves no request; the deadline slot exists so that a deadline armed
+         * on it is never mistaken for another thread's. An NTS build has no such confusion to
+         * avoid (one interpreter, one thread), so it records nothing. */
+#ifdef ZTS
         if (vphp_deadline_register() != 0) {
             set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
             return VPHP_STARTUP_FAILED;
         }
+#endif
         g_attached = 1;
         return VPHP_OK;
     }
@@ -1536,14 +1753,99 @@ VPHP_API int vphp_thread_attach(void) {
     /* Idempotent: a thread that is already registered gets its existing slot.
      * This is the call that gives the thread its own EG()/PG()/SG() copies. */
     ts_resource(0);
-#endif
     /* Only after ts_resource(): the slot stores &EG(), which is this thread's copy. */
     if (vphp_deadline_register() != 0) {
         set_last_error("no deadline slot left; raise VPHP_MAX_ENGINE_THREADS");
         return VPHP_STARTUP_FAILED;
     }
+#else
+    /* Nothing to register: an NTS engine has one set of globals and this is the one thread that
+     * owns them. `vphp_deadline_register` would refuse anyway, which is why it is not called. */
+#endif
     g_attached = 1;
     return VPHP_OK;
+}
+
+/* Adopt an engine inherited through `fork()`.
+ *
+ * **What this actually repairs, and when it is needed.**
+ *
+ * The engine records ownership two ways: the thread identity that is allowed to attach (NTS), and the
+ * per-lane state of whatever request was in flight. A `fork()` on the engine's own thread inherits
+ * both correctly -- `pthread_self()` is the address of the thread descriptor, and `fork()` makes the
+ * caller the only thread in the child, so the child's thread has the *same* identity the parent
+ * recorded. Measured: the `serve` suite passes with this call removed, because `--serve` forks on the
+ * thread that booted the engine.
+ *
+ * A fork on **any other** thread inherits a different identity, so `vphp_thread_attach()` refuses
+ * (`VPHP_THREAD_TAKEN`) and the child can serve nothing. That is the case this exists for, and
+ * `vphp_thread_attach` names this function in its refusal so a host that hits it knows what to add.
+ * Discarding the output buffers matters for the same shape of mistake: a child forked while a request
+ * was in flight would otherwise append its first response to the parent's half-finished one.
+ *
+ * # Why ZTS is refused rather than supported
+ *
+ * Under ZTS the child inherits TSRM's thread table mid-life: a mutex-guarded structure describing
+ * every parent thread, each entry pointing at globals the child does not own, plus a thread-local
+ * that still holds the *parent's* entry. `ts_resource()` would therefore return the parent's
+ * storage through copy-on-write rather than register anything, and any table mutex the parent held
+ * at the moment of the fork stays held forever in the child.
+ *
+ * That can be papered over, and doing so would be a claim nobody has measured. It is also not
+ * needed: a ZTS engine already serves many lanes in one process, so forking it buys nothing that
+ * `Engine::attach()` on a second thread does not. So the honest answer is a refusal that names the
+ * model, and the caller's response is to use the NTS engine this whole mode exists for.
+ *
+ * # What a caller must do
+ *
+ * Call it in the child, once, before serving anything, and nowhere else.
+ *
+ * Returns VPHP_OK, or:
+ *  - `VPHP_NO_ENGINE` when no engine is running to adopt,
+ *  - `VPHP_STARTUP_FAILED` in the parent process, which has nothing to adopt,
+ *  - `VPHP_STARTUP_FAILED` under ZTS, for the reason above. */
+VPHP_API int vphp_adopt_after_fork(void) {
+#if defined(_WIN32)
+    set_last_error("fork() does not exist on this platform, so there is no engine to adopt");
+    return VPHP_STARTUP_FAILED;
+#elif defined(ZTS)
+    set_last_error(
+        "a thread-safe engine is not adopted after fork(): TSRM's inherited thread table describes "
+        "the parent's threads, and its mutexes are held by threads the child does not have. Use the "
+        "NTS engine for a forking host, or serve several lanes in one process with "
+        "Engine::attach()");
+    return VPHP_STARTUP_FAILED;
+#else
+    long pid = (long)getpid();
+    if (pid == g_engine_parent_pid) {
+        set_last_error(
+            "vphp_adopt_after_fork() is for a forked child; this process is the one that started "
+            "the engine");
+        return VPHP_STARTUP_FAILED;
+    }
+    if (!g_engine_running) {
+        return VPHP_NO_ENGINE;
+    }
+    g_engine_adopter_pid = pid;
+    g_engine_inherited = 1;
+
+    /* The child's only thread becomes the engine's one thread. The parent's `g_engine_thread` is
+     * deliberately not inherited: it answers a question about the parent. */
+    g_engine_thread = 0;
+    g_attached = 0;
+
+    /* Nothing about the parent's in-flight request is true here. */
+    g_request_active = 0;
+    free(g_output);  g_output  = NULL; g_output_len  = g_output_cap  = 0;
+    free(g_headers); g_headers = NULL; g_headers_len = g_headers_cap = 0;
+    free(g_spans);   g_spans   = NULL; g_span_count = g_span_cap = 0;
+    free(g_log);     g_log     = NULL; g_log_len     = g_log_cap     = 0;
+
+    g_engine_owner_thread = vphp_thread_identity();
+    g_engine_thread = 1;
+    g_attached = 1;
+    return VPHP_OK;
+#endif
 }
 
 VPHP_API void vphp_thread_detach(void) {
@@ -1711,26 +2013,33 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
      * either: zend_alter_ini_entry_chars() mutates the engine's shared ini_directives
      * hash, and two threads doing it at once corrupt it -- measured as a SIGSEGV with
      * four concurrent requests. The mutex serialises only this write, and only for
-     * requests that carry a deadline. */
+     * requests that carry a deadline.
+     *
+     * Under NTS the same write is correct *and* necessary: `php_request_startup()` already
+     * ran above, so the INI value it read was whatever the host configured, and the directive
+     * has to describe *this* request's budget before `zend_set_timeout()` is called. */
     if (info->timeout_seconds > 0) {
+#ifdef ZTS
+        /* Keeps the shared directive inert; the monitor enforces the real budget. */
+        static const char zero[] = "0";
+        const char *value = zero;
+#else
+        char value[32];
+        snprintf(value, sizeof(value), "%ld", (long)info->timeout_seconds);
+#endif
         vphp_lock_ini();
         zend_try {
-            /* **`max_execution_time=0`, deliberately, and the request's real deadline is what
-             * the monitor arms.** The value written here reaches the *shared* INI table, so
-             * writing the request's own timeout would publish it to every thread — and
-             * `OnUpdateTimeout` would arm PHP's timer from it. On macOS that timer is
-             * `setitimer`, one per process, so the last request to write would decide
-             * everybody's deadline. Writing 0 keeps the directive inert; nothing reads it,
-             * because `vphp_disarm_php_timer()` clears it before the script runs anyway. */
             zend_string *key = zend_string_init(ZEND_STRL("max_execution_time"), 0);
-            zend_alter_ini_entry_chars(key, "0", 1,
+            zend_alter_ini_entry_chars(key, value, strlen(value),
                                        ZEND_INI_USER, ZEND_INI_STAGE_RUNTIME);
             zend_string_release(key);
         } zend_end_try();
         vphp_unlock_ini();
-        /* The INI write above arms a zero-length timer through `OnUpdateTimeout`, and a host
-         * whose own ini said something else would have armed a real one. Clear it, then arm
-         * the deadline the monitor enforces. */
+        /* Under ZTS the INI write above arms a zero-length timer through `OnUpdateTimeout`, and a
+         * host whose own ini said something else would have armed a real one: clear it, then arm
+         * the deadline the monitor enforces. Under NTS the write above is the real budget and
+         * `vphp_arm_deadline` arms it directly, because one interpreter means PHP's own
+         * process-wide timer describes exactly one request. */
         vphp_disarm_php_timer();
         vphp_arm_deadline(info->timeout_seconds);
     } else {
@@ -1780,8 +2089,15 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
  * Returns a vphp_outcome value.
  */
 static int run_script(const char *filename) {
-    /* After php_request_startup() and before the script: see vphp_disarm_php_timer. */
+    /* **ZTS only, and the `#ifdef` is load-bearing rather than tidy.** This clears PHP's timer so a
+     * ZTS lane cannot be given a neighbour's deadline; the shim's monitor owns the budget instead.
+     * Under NTS the budget *is* PHP's timer — `vphp_request_begin` armed it from the request's own
+     * `max_execution_time`, and disarming here would silently remove the only deadline an NTS
+     * request has. Measured: with the disarm unconditional, `while (true) { }` under a one-second
+     * budget ran forever and the suite hung rather than failing. */
+#ifdef ZTS
     vphp_disarm_php_timer();
+#endif
     /* php_execute_script() chdirs to the primary script's directory and
      * restores the old one afterwards. Relative includes resolve against the
      * including script's own directory first, so this only matters for a bare

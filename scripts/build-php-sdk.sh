@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 # Build a PHP embed SDK from a source tree, for the volucer-php-plugin crates.
 #
-#   scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared]
+#   scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 [static|shared] [zts|nts]
+#
+# The fourth argument selects the thread model, and it is a *build* choice, not a feature flag:
+# ZTS and NTS produce different binaries whose extensions cannot be mixed. The default is `zts`,
+# because a loadable module needs an engine that can serve several lanes.
+#
+# **When NTS is the right choice.** A distribution's PHP is NTS, and its extensions are compiled
+# against the NTS module API, so an NTS engine is the one that can load them. It can also serve
+# exactly one thread, which is why an NTS engine belongs in a process of its own — the `host`
+# binary, never the module. That asymmetry is the reason the argument exists rather than a global
+# default: the module must be ZTS.
 #
 # Produces the `UnixDevel` layout volucer-php-sdk::inspect expects:
 #
@@ -50,9 +60,10 @@
 #     VOLUCER_TEST_EXTENSION_DIR at it.
 set -euo pipefail
 
-SRC=${1:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
-DEST=${2:?usage: build-php-sdk.sh <php-source> <dest> [static|shared]}
+SRC=${1:?usage: build-php-sdk.sh <php-source> <dest> [static|shared] [zts|nts]}
+DEST=${2:?usage: build-php-sdk.sh <php-source> <dest> [static|shared] [zts|nts]}
 MODE=${3:-static}
+THREADING=${4:-zts}
 
 # `nproc` is GNU coreutils; macOS has `sysctl -n hw.ncpu` and nothing else.
 JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
@@ -60,6 +71,10 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 case "$MODE" in
     static|shared) ;;
     *) echo "mode must be 'static' or 'shared', not '$MODE'"; exit 1 ;;
+esac
+case "$THREADING" in
+    zts|nts) ;;
+    *) echo "threading must be 'zts' or 'nts', not '$THREADING'"; exit 1 ;;
 esac
 
 SRC=$(cd "$SRC" && pwd)
@@ -124,7 +139,7 @@ fi
 # `--disable-all` keeps the engine small and the build short; everything the host
 # needs to serve a request is enabled explicitly.
 cd "$SRC"
-echo "==> configuring (ZTS, $MODE embed)"
+echo "==> configuring ($THREADING, $MODE embed)"
 # The OpenSSL prefix is platform-specific: Debian installs headers and `.pc` files under one
 # prefix, while MacPorts 3.x keeps openssl3's in `libexec/openssl3`. Passing the right one is
 # what lets `--with-openssl` find its headers without a global CFLAGS.
@@ -132,9 +147,16 @@ OPENSSL_PREFIX=
 if [ "$(uname -s)" = "Darwin" ]; then
     OPENSSL_PREFIX="=/opt/local/libexec/openssl3"
 fi
+# `--enable-zts` and `--disable-zts` are not two settings of one binary: they change the ABI every
+# extension is compiled against. Saying it explicitly, rather than relying on the configure
+# default, is what makes the pair nameable and the result assertable below.
+ZTS_FLAG=--enable-zts
+if [ "$THREADING" = "nts" ]; then
+    ZTS_FLAG=--disable-zts
+fi
 ./configure \
     --enable-embed="$MODE" \
-    --enable-zts \
+    "$ZTS_FLAG" \
     --disable-cgi \
     --disable-cli \
     --disable-phpdbg \
@@ -152,9 +174,19 @@ fi
     --with-zlib \
     > "$DEST.configure.log" 2>&1 || { echo "configure failed:"; tail -30 "$DEST.configure.log"; exit 1; }
 
-if ! grep -q '^#define ZTS 1' main/php_config.h; then
-    echo "configure did not produce a ZTS engine (main/php_config.h has no '#define ZTS 1')"
-    exit 1
+if [ "$THREADING" = "zts" ]; then
+    if ! grep -q '^#define ZTS 1' main/php_config.h; then
+        echo "configure did not produce a ZTS engine (main/php_config.h has no '#define ZTS 1')"
+        exit 1
+    fi
+else
+    # `/* #undef ZTS */` is how autoheader records a disabled option, and the shim's NTS build
+    # depends on this exact state: `ZEND_TLS` is plain `static` only when `ZTS` is undefined, and
+    # every TSRM call is compiled out with it.
+    if grep -q '^#define ZTS 1' main/php_config.h; then
+        echo "configure produced a ZTS engine in an NTS build (--disable-zts was ignored)"
+        exit 1
+    fi
 fi
 
 echo "==> building"
@@ -293,8 +325,10 @@ for symbol in php_embed_init php_embed_shutdown; do
 done
 
 if [ "$MODE" = "shared" ]; then
-    if [ -z "$(has_symbol tsrm_get_ls_cache)" ]; then
-        echo "warning: $ENGINE does not export tsrm_get_ls_cache; is this really shared?"
+    if [ "$THREADING" = "zts" ]; then
+        if [ -z "$(has_symbol tsrm_get_ls_cache)" ]; then
+            echo "warning: $ENGINE does not export tsrm_get_ls_cache; is this really shared?"
+        fi
     fi
     # What the module needs, checked here so a broken SDK fails at build time
     # rather than at an operator's first extension load. A module is a cdylib and
@@ -324,7 +358,12 @@ fi
 echo "==> done"
 echo "    headers: $DEST/include/main/php.h"
 echo "    engine:  $ENGINE ($(du -h "$ENGINE" | cut -f1))"
+echo "    threads: $THREADING"
 echo "verify with: cargo run -p volucer-php-sdk --example inspect -- $DEST"
+if [ "$THREADING" = "nts" ]; then
+    echo "note: this is a single-threaded engine; it serves the host binary, not the module"
+    echo "build the NTS host with: PHP_SDK_PATH=$DEST cargo build -p volucer-php-ffi --features host --bin volucer-php-host"
+fi
 if [ "$MODE" = "shared" ]; then
     echo "build the loadable module with: PHP_SDK_PATH=$DEST cargo build -p volucer-php-module"
     echo "prove it end to end with:       PHP_SDK_PATH=$DEST cargo run -p volucer-php-module --example direct_load"
