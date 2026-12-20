@@ -15,7 +15,7 @@ name = "volucer_php"
 crate-type = ["cdylib"]
 
 [dependencies]
-volucer-php-ffi = { workspace = true }
+volucer-php-ffi = { workspace = true, features = ["prefork"] }
 
 [build-dependencies]
 volucer-php-sdk = { workspace = true }

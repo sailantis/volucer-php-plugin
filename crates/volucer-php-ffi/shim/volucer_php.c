@@ -1844,6 +1844,14 @@ VPHP_API int vphp_adopt_after_fork(void) {
     g_engine_owner_thread = vphp_thread_identity();
     g_engine_thread = 1;
     g_attached = 1;
+    /* The engine computed its stack limit when `php_module_startup()` ran, on the manager's main
+     * thread. This thread has its own stack: forked as a thread of the manager it inherits the
+     * *parent's* stack identity, and a thread created in the child (the worker's lane) has a
+     * different one entirely. Left alone, the limit describes a stack this thread is not on, and
+     * every compilation fails with "Maximum call stack size reached" — observed on the prefork
+     * path. Recomputing here is the same call `zend_new_thread_end_handler` makes when PHP starts
+     * a thread of its own. */
+    zend_call_stack_init();
     return VPHP_OK;
 #endif
 }

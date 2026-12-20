@@ -26,7 +26,7 @@ use volucer_php_sdk::Sdk;
 /// legal features are one fact: a third single-threaded host feature must not be able to appear
 /// without this gate learning about it.
 fn single_threaded_host() -> bool {
-    cfg!(feature = "host") || cfg!(feature = "serve")
+    cfg!(feature = "host") || cfg!(feature = "serve") || cfg!(feature = "prefork")
 }
 
 fn main() {
@@ -75,9 +75,9 @@ fn main() {
         // defence that is cheap and unambiguous; the module's own `build.rs` refuses the same thing.
         panic!(
             "{} is a non-thread-safe (NTS) PHP build, and this crate is being built without a \
-             single-threaded host feature (`host` or `serve`). An NTS engine can only be used by one \
-             thread per process; build a host with `--features host`, or point PHP_SDK_PATH at a ZTS \
-             SDK",
+             single-threaded host feature (`host`, `serve` or `prefork`). An NTS engine can only \
+             be used by one thread per process; build a host with `--features host`, or point \
+             PHP_SDK_PATH at a ZTS SDK",
             root.display()
         );
     }

@@ -660,6 +660,26 @@ pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     }
 }
 
+/// Adopt an engine inherited through `fork()` in a prefork worker.
+///
+/// The module exports this optional entry point; the host calls it once in the child before the
+/// first attach. It returns `VM_OK`, or the module's last error when no engine is running, this is
+/// the parent, or the engine is thread-safe.
+#[no_mangle]
+pub extern "C" fn vm_adopt_after_fork() -> c_int {
+    let result = catch_unwind(AssertUnwindSafe(
+        || match volucer_php_ffi::adopt_after_fork_raw() {
+            Ok(()) => rc::OK,
+            Err(volucer_php_ffi::Error::NoEngine) => fail(
+                rc::ERR_NO_ENGINE,
+                "this process has no running PHP engine to adopt",
+            ),
+            Err(err) => fail(rc::ERR_START_FAILED, &err.to_string()),
+        },
+    ));
+    result.unwrap_or_else(|payload| fail(rc::ERR_PANIC, &panic_message(&payload)))
+}
+
 /// Boot `entrypoint` once inside a resident PHP request and serve requests on this thread.
 ///
 /// # Safety

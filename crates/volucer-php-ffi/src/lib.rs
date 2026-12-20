@@ -1220,6 +1220,11 @@ pub fn adopt_after_fork() -> Result<(), Error> {
     }
 }
 
+/// Adopt an inherited NTS engine directly through the shim (the module ABI entry point).
+pub fn adopt_after_fork_raw() -> Result<(), Error> {
+    adopt_after_fork()
+}
+
 // ---------------------------------------------------------------------------
 // Worker mode
 // ---------------------------------------------------------------------------

@@ -16,6 +16,9 @@ host = ["dep:volucer-language-protocol"]
 # Unix only, because it needs `fork()` and a child that inherits the accepted socket. Implies nothing
 # about `host` -- the two are alternative front-ends to the same engine.
 serve = ["dep:volucer-worker"]
+# Builds the module (`volucer_php`) against an NTS embed engine for Volucer's `embedded_prefork`
+# backend: one interpreter per forked worker process.
+prefork = []
 
 [[bin]]
 # Declared with the feature it needs, so `cargo build` without it neither builds nor attempts to

@@ -73,22 +73,11 @@ fn main() {
             sdk.linkage
         );
     }
-    if !sdk.thread_safety.is_zts() {
-        // **NTS is refused here and allowed in the host binary, and the difference is the
-        // container.** A module is loaded into Volucer's own process and serves several lanes at
-        // once; a non-thread-safe engine has one executor, one set of SAPI globals and no second
-        // TSRM slot, so lanes would share them. The failure is not an error: `vphp_thread_attach`
-        // would refuse the second thread (since the engine knows its owner), and a host that ignored
-        // the refusal would read another request's body. `volucer-php-host` is single-threaded by
-        // construction, which is why an NTS engine is legitimate there and only there.
-        panic!(
-            "{} is not a ZTS PHP build ({:?}); a loadable module serves concurrent lanes and \
-             requires thread safety. Use an NTS SDK only for `volucer-php-host`, which runs one \
-             interpreter on one thread",
-            root.display(),
-            sdk.thread_safety
-        );
-    }
+    // Both threading models can back a module:
+    // - ZTS for `embedded_language` (several lanes in one process);
+    // - NTS for `embedded_prefork` (one interpreter per forked worker process).
+    // The host selects the matching loader by backend kind, so the module itself does not need to
+    // refuse NTS here.
 
     println!(
         "cargo::warning=volucer-php-module linking shared PHP {} from {}",
