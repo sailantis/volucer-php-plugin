@@ -206,7 +206,7 @@ makes the conformance test a statement about one release:
 
 ```toml
 [dev-dependencies]
-volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.3" }
 ```
 
 The split is deliberate and it is what keeps each CI self-contained: Volucer tests the loader against a
@@ -1614,8 +1614,9 @@ version it was built against and is tested against the oldest and newest Volucer
 support.
 
 **`volucer-module` resolves by tag.** It lives in the Volucer repository, because a manifest and an
-ABI are promises the *host* enforces, and `v0.9.0` is the first Volucer release that contains it. The
-workspace manifest pins that tag.
+ABI are promises the *host* enforces. `v0.9.0` was the first Volucer release that contained it; the
+workspace manifest currently pins `v0.10.0-rc.3`, which adds the manifest `threading` field and
+`probe_raw` the packaging example needs.
 
 Two earlier arrangements are worth knowing about, because both looked correct:
 

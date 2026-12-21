@@ -290,8 +290,8 @@ dependencies = [
 
 [[package]]
 name = "volucer-module"
-version = "0.9.0"
-source = "git+https://github.com/sailantis/volucer?tag=v0.9.0#a365c3dc10d78a072da982e6df5cd36d250f8d90"
+version = "0.10.0-rc.3"
+source = "git+https://github.com/sailantis/volucer?tag=v0.10.0-rc.3#65f9f729744fe6930d95bdd4707a2cb4e06db843"
 dependencies = [
  "libloading",
  "serde",
@@ -342,8 +342,8 @@ dependencies = [
 
 [[package]]
 name = "volucer-worker"
-version = "0.9.0"
-source = "git+https://github.com/sailantis/volucer?tag=v0.9.0#a365c3dc10d78a072da982e6df5cd36d250f8d90"
+version = "0.10.0-rc.3"
+source = "git+https://github.com/sailantis/volucer?tag=v0.10.0-rc.3#65f9f729744fe6930d95bdd4707a2cb4e06db843"
 dependencies = [
  "crc32c",
  "serde",

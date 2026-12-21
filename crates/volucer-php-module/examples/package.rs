@@ -48,12 +48,38 @@ fn run() -> Result<(), String> {
     let out = args
         .next()
         .map(PathBuf::from)
-        .ok_or_else(|| "usage: package <out-dir> [--module <path>]".to_string())?;
+        .ok_or_else(|| "usage: package <out-dir> [--module <path>] [--host <path>]".to_string())?;
     let mut module_override = None;
+    let mut host_override = None;
+    let mut threading_override = None;
+    let mut ini = None;
+    let mut extension_dir = None;
+    let mut engine_link = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--module") => {
                 module_override = args.next().map(PathBuf::from);
+            }
+            Some("--host") => {
+                host_override = args.next().map(PathBuf::from);
+            }
+            Some("--threading") => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--threading needs zts or nts".to_string())?;
+                match value.to_str() {
+                    Some("zts" | "nts") => threading_override = value.to_str().map(str::to_string),
+                    _ => return Err("--threading needs zts or nts".to_string()),
+                }
+            }
+            Some("--ini") => {
+                ini = args.next().and_then(|v| v.to_str().map(str::to_string));
+            }
+            Some("--extension-dir") => {
+                extension_dir = args.next().and_then(|v| v.to_str().map(str::to_string));
+            }
+            Some("--engine-link") => {
+                engine_link = args.next().and_then(|v| v.to_str().map(str::to_string));
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -81,20 +107,34 @@ fn run() -> Result<(), String> {
             }
         ));
     }
-    if sdk.thread_safety != ThreadSafety::Zts {
+    let sdk_threading = sdk.thread_safety.as_str();
+    if let Some(requested) = threading_override.as_deref() {
+        if requested != sdk_threading {
+            return Err(format!(
+                "{} is {sdk_threading}, and --threading {requested} was requested",
+                root.display()
+            ));
+        }
+    }
+    if sdk.thread_safety == ThreadSafety::Unknown {
         return Err(format!(
-            "{} is not thread safe, and a module backend serves concurrent requests",
+            "{} does not say whether it is thread safe, and a package cannot guess",
             root.display()
         ));
     }
-    let engine = sdk
-        .engine_dll
-        .as_deref()
-        .ok_or_else(|| format!("{} has no engine binary to ship", root.display()))?;
+    // The engine to ship beside the module. On Windows a shared build has `php8ts.dll`/`php8.dll`; on
+    // Unix the shared engine is the SDK's embed library (`libphp.so`). Distro packages may instead
+    // name a system library to symlink (`--engine-link`) so the plugin does not duplicate PHP's own
+    // shared object.
+    let engine = sdk.engine_dll.as_deref().unwrap_or(&sdk.embed_lib);
+    if sdk.engine_dll.is_some() && !engine.is_file() {
+        return Err(format!("{} has no engine binary to ship", root.display()));
+    }
 
     std::fs::create_dir_all(&out).map_err(|err| format!("{}: {err}", out.display()))?;
 
     // 2. The module, then the engine beside it — which is the layout the module's rpath promises.
+    let mut shipped = Vec::new();
     let module = module_override.unwrap_or_else(default_module_path);
     if !module.is_file() {
         return Err(format!(
@@ -106,24 +146,70 @@ fn run() -> Result<(), String> {
         .file_name()
         .ok_or_else(|| format!("{} has no file name", module.display()))?;
     copy(&module, &out.join(module_name))?;
-    let engine_name = engine
-        .file_name()
-        .ok_or_else(|| format!("{} has no file name", engine.display()))?;
-    copy(engine, &out.join(engine_name))?;
+    shipped.push(module_name.to_string_lossy().into_owned());
 
-    // 3. The engine's closure. `deplister` is the tree's own answer to "what does this need", so it
-    //    is used when present; otherwise the sibling DLLs, which is the layout a PHP tree has.
-    let mut shipped = vec![engine_name.to_string_lossy().into_owned()];
-    for dependency in engine_dependencies(engine, &sdk) {
-        let Some(name) = dependency.file_name() else {
-            continue;
-        };
-        let name = name.to_string_lossy().into_owned();
-        if shipped.contains(&name) {
-            continue;
+    if let Some(target) = engine_link {
+        let link = out.join(if cfg!(windows) {
+            "php8ts.dll"
+        } else {
+            "libphp.so"
+        });
+        if link.exists() {
+            std::fs::remove_file(&link).ok();
         }
-        copy(&dependency, &out.join(&name))?;
-        shipped.push(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)
+            .map_err(|err| format!("symlink {} -> {target}: {err}", link.display()))?;
+        #[cfg(windows)]
+        std::fs::copy(&target, &link)
+            .map_err(|err| format!("copy {} -> {}: {err}", target, link.display()))?;
+        shipped.push(
+            link.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+    } else {
+        let engine_name = engine
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", engine.display()))?;
+        // A distro's shared engine is often named `libphp8.5.so` while the module links `libphp.so`
+        // and the loader looks for `libphp.so` via `$ORIGIN`; shipping it under the name the module
+        // links is what lets `verify` and `dlopen` find it.
+        #[cfg(unix)]
+        let shipped_name = "libphp.so".to_string();
+        #[cfg(windows)]
+        let shipped_name = engine_name.to_string_lossy().into_owned();
+        copy(engine, &out.join(&shipped_name))?;
+        shipped.push(shipped_name);
+
+        // 3. The engine's closure. `deplister` is the tree's own answer to "what does this need", so it
+        //    is used when present; otherwise the sibling DLLs, which is the layout a PHP tree has.
+        for dependency in engine_dependencies(engine, &sdk) {
+            let Some(name) = dependency.file_name() else {
+                continue;
+            };
+            let name = name.to_string_lossy().into_owned();
+            if shipped.contains(&name) {
+                continue;
+            }
+            copy(&dependency, &out.join(&name))?;
+            shipped.push(name);
+        }
+    }
+
+    let mut host_name = None;
+    if let Some(host) = host_override {
+        if !host.is_file() {
+            return Err(format!("{} is missing", host.display()));
+        }
+        let name = host
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", host.display()))?
+            .to_string_lossy()
+            .into_owned();
+        copy(&host, &out.join(&name))?;
+        shipped.push(name.clone());
+        host_name = Some(name);
     }
 
     // 4. The manifest, from the SDK rather than from constants.
@@ -138,7 +224,27 @@ fn run() -> Result<(), String> {
     // **The thread model is a fact about the artifact, so it is emitted rather than assumed.** A
     // module is only legal on a ZTS engine, and saying so in the package is what lets an operator (and
     // `verify`) compare the claim against the binary instead of trusting the directory's name.
-    let threading = sdk.thread_safety.as_str();
+    let threading = sdk_threading;
+    let mut capabilities = Vec::new();
+    capabilities.extend(["embedded", "worker", "per_request"]);
+    if host_name.is_some() {
+        capabilities.push("isolated_host");
+    }
+    let capabilities = capabilities
+        .iter()
+        .map(|cap| format!("\"{cap}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut optional = String::new();
+    if let Some(host) = &host_name {
+        optional.push_str(&format!("host = \"{host}\"\n"));
+    }
+    if let Some(ini) = &ini {
+        optional.push_str(&format!("ini = \"{ini}\"\n"));
+    }
+    if let Some(dir) = &extension_dir {
+        optional.push_str(&format!("extension_dir = \"{dir}\"\n"));
+    }
     let manifest = format!(
         r#"# Written by `cargo run -p volucer-php-module --example package`.
 # Nothing here is hand-written: the version and the module API come from the headers the module was
@@ -153,10 +259,10 @@ target = "{target}"
 threading = "{threading}"
 
 module = "{module}"
-php_api = {zend_api}
+{optional}php_api = {zend_api}
 zend_module_api = {zend_api}
 
-capabilities = ["embedded", "worker", "per_request"]
+capabilities = [{capabilities}]
 "#,
         runtime = sdk.header_version,
         module = module_name.to_string_lossy(),
@@ -167,7 +273,7 @@ capabilities = ["embedded", "worker", "per_request"]
 
     println!("packaged {}:", out.display());
     println!("  module      {}", module_name.to_string_lossy());
-    println!("  engine      {}", engine_name.to_string_lossy());
+    println!("  threading   {threading}");
     println!("  runtime     {}", sdk.header_version);
     println!("  module API  {zend_api}");
     println!("  target      {target}");

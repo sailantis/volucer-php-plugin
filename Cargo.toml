@@ -5,8 +5,9 @@ members = ["crates/*"]
 # **`volucer-module` resolves by tag, because the crate has a release now.**
 #
 # The crate moved into the Volucer repository, because a manifest and an ABI are promises the *host*
-# enforces, so the type that holds them belongs wherever the loader is. Volucer `v0.9.0` is the first
-# release that contains it, so that is what this pins.
+# enforces, so the type that holds them belongs wherever the loader is. `v0.9.0` was the first
+# release that contained it; the pin is now `v0.10.0-rc.3`, which adds the manifest `threading` field
+# and `probe_raw` that the packaging example needs.
 #
 # The history is worth keeping because both wrong answers were tried. First a `[patch]` over a
 # `tag = "v0.9.0"` dependency that did not exist: the pin then resolved only from a stale
@@ -28,7 +29,7 @@ repository = "https://github.com/sailantis/volucer-php-plugin"
 volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
 # The host-side ABI: the loader, the manifest and the package verifier. By tag — see the comment above
 # the workspace table for why, and for the two arrangements that did not work.
-volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.3" }
 # The worker protocol's codec. `--serve` writes frames with it rather than with a second
 # implementation of the same 16-byte header: the codec is symmetric by construction, so the bytes this
 # host writes are the bytes Volucer's own client reads, and a divergence is a compile error rather
@@ -36,7 +37,7 @@ volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" 
 #
 # By tag for the same reason as `volucer-module`, and it is not on crates.io — the API answers 404 for
 # `volucer-worker`, so a version pin would resolve from nothing.
-volucer-worker = { git = "https://github.com/sailantis/volucer", tag = "v0.9.0" }
+volucer-worker = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.3" }
 volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
 volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
 volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }
