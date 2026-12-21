@@ -27,6 +27,14 @@ name = "volucer-php-host"
 path = "src/bin/volucer-php-host.rs"
 required-features = ["host"]
 
+[[example]]
+# The example's own `#![cfg(all(unix, feature = "serve"))]` leaves an empty crate on other targets or
+# without the feature, which `cargo clippy --all-targets` and `cargo test` refuse for having no `main`.
+# Declaring it here keeps the example out of builds that cannot compile it.
+name = "hop_cost"
+path = "examples/hop_cost.rs"
+required-features = ["serve"]
+
 [dependencies]
 thiserror.workspace = true
 volucer-language-protocol = { workspace = true, optional = true }

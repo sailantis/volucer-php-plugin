@@ -169,16 +169,17 @@ fn run() -> Result<(), String> {
                 .unwrap_or_default(),
         );
     } else {
-        let engine_name = engine
-            .file_name()
-            .ok_or_else(|| format!("{} has no file name", engine.display()))?;
         // A distro's shared engine is often named `libphp8.5.so` while the module links `libphp.so`
         // and the loader looks for `libphp.so` via `$ORIGIN`; shipping it under the name the module
         // links is what lets `verify` and `dlopen` find it.
         #[cfg(unix)]
         let shipped_name = "libphp.so".to_string();
         #[cfg(windows)]
-        let shipped_name = engine_name.to_string_lossy().into_owned();
+        let shipped_name = engine
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", engine.display()))?
+            .to_string_lossy()
+            .into_owned();
         copy(engine, &out.join(&shipped_name))?;
         shipped.push(shipped_name);
 
