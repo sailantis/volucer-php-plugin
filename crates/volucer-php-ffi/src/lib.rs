@@ -1504,32 +1504,33 @@ unsafe fn ctext<'a>(ptr: *const c_char, len: usize) -> &'a str {
     std::str::from_utf8(bytes).unwrap_or("<not utf-8>")
 }
 
-/// The C form of a request: what crosses the ABI, pointing into an [`OwnedRequest`].
+/// The C form of a request: what crosses the ABI, pointing into an [`OwnedRequest`] — or, on the
+/// borrowed path, into storage the host keeps alive for the iteration.
 ///
 /// Never constructed by hand outside this module — [`OwnedRequest::view`] builds it — because a
-/// `RawWorkerRequest` whose pointers do not refer to something alive is a use-after-free the type system
-/// cannot catch.
+/// `BorrowedWorkerRequest` whose pointers do not refer to something alive is a use-after-free the type
+/// system cannot catch.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
-struct RawWorkerRequest {
-    method: *const c_char,
-    method_len: usize,
-    uri: *const c_char,
-    uri_len: usize,
-    path: *const c_char,
-    path_len: usize,
-    query: *const c_char,
-    query_len: usize,
-    content_type: *const c_char,
-    content_type_len: usize,
-    cookie: *const c_char,
-    cookie_len: usize,
-    body: *const c_char,
-    body_len: usize,
-    server: *const WorkerPair,
-    server_count: usize,
-    headers: *const WorkerPair,
-    header_count: usize,
+pub struct BorrowedWorkerRequest {
+    pub method: *const c_char,
+    pub method_len: usize,
+    pub uri: *const c_char,
+    pub uri_len: usize,
+    pub path: *const c_char,
+    pub path_len: usize,
+    pub query: *const c_char,
+    pub query_len: usize,
+    pub content_type: *const c_char,
+    pub content_type_len: usize,
+    pub cookie: *const c_char,
+    pub cookie_len: usize,
+    pub body: *const c_char,
+    pub body_len: usize,
+    pub server: *const WorkerPair,
+    pub server_count: usize,
+    pub headers: *const WorkerPair,
+    pub header_count: usize,
 }
 
 /// The callbacks a host publishes for one worker lane.
@@ -1670,8 +1671,8 @@ impl OwnedRequest {
     }
 
     /// The borrowed view the module reads.
-    fn view(&self) -> RawWorkerRequest {
-        RawWorkerRequest {
+    fn view(&self) -> BorrowedWorkerRequest {
+        BorrowedWorkerRequest {
             method: self.method.as_ptr(),
             method_len: self.method.as_bytes().len(),
             uri: self.uri.as_ptr(),
@@ -1720,7 +1721,7 @@ struct OpsContext<'a> {
 /// A panic must not cross into C: that is undefined behaviour, and a PHP thread unwinding through Rust
 /// frames is a crash the host cannot diagnose.
 unsafe extern "C" fn worker_trampoline_take(
-    out: *mut RawWorkerRequest,
+    out: *mut BorrowedWorkerRequest,
     context: *mut c_void,
 ) -> c_int {
     if out.is_null() || context.is_null() {
@@ -1787,9 +1788,36 @@ fn lock_ctx<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The C form of a [`WorkerOps`] implementation.
 #[repr(C)]
 struct RawWorkerOps {
-    take_request: Option<unsafe extern "C" fn(*mut RawWorkerRequest, *mut c_void) -> c_int>,
+    take_request: Option<unsafe extern "C" fn(*mut BorrowedWorkerRequest, *mut c_void) -> c_int>,
     send_response: Option<unsafe extern "C" fn(*const WorkerResponse, *mut c_void)>,
     context: *mut c_void,
+}
+
+/// A host's raw worker callbacks, called with borrowed pointers and no intermediate copy.
+///
+/// The C shim already speaks this shape: `vphp_worker_ops` is a `take_request` that fills a borrowed
+/// descriptor and a `send_response` that reads one. [`WorkerOps`] wraps that in owned Rust values, which
+/// is right for a host written in Rust and wrong for one that already keeps its request alive for the
+/// whole iteration — a language module is exactly that host, and it was copying every field and every
+/// header into `String`s only for this crate to copy them again into `CString`s.
+///
+/// So this is the second entry point: the host's pointers reach the shim as they are, and the host owns
+/// the lifetime, which its own ABI contract states it does (a request's strings stay valid until that
+/// request's `send_response` returns).
+///
+/// # Safety
+///
+/// The caller guarantees that every pointer in a `BorrowedWorkerRequest` it fills stays valid until the
+/// matching `send_response` returns, and that neither callback unwinds.
+#[repr(C)]
+pub struct RawWorkerTable {
+    /// Fill `out` with the next request, or return `0` to end the lane (negative on host failure).
+    pub take_request:
+        Option<unsafe extern "C" fn(*mut BorrowedWorkerRequest, *mut c_void) -> c_int>,
+    /// Deliver one response.
+    pub send_response: Option<unsafe extern "C" fn(*const WorkerResponse, *mut c_void)>,
+    /// Passed back to both callbacks unchanged.
+    pub context: *mut c_void,
 }
 
 /// Whether this build can run worker lanes at all.
@@ -1832,6 +1860,34 @@ pub fn run_worker(entrypoint: impl AsRef<Path>, ops: &dyn WorkerOps) -> Result<O
     // `context` outlives the call, which is the ABI's requirement. The `unsafe` is inside the shim
     // wrapper, which is where the one `unsafe` block for this entry point lives.
     let code = shim::worker_run(entrypoint.as_ptr(), &raw);
+    match code {
+        rc::NO_ENGINE => Err(Error::NoEngine),
+        rc::NOT_ATTACHED => Err(Error::NotAttached),
+        rc::STARTUP_FAILED => Err(Error::Startup(shim::last_error())),
+        other => Ok(outcome_from(other)),
+    }
+}
+
+/// [`run_worker`] with the host's own borrowed pointers — no copies on the way in.
+///
+/// # Safety
+///
+/// The caller keeps every pointer a `take_request` publishes valid until that request's `send_response`
+/// returns, and both callbacks in `ops` obey the same contract as [`WorkerOps`]'s (no unwinding, no
+/// re-entry).
+pub unsafe fn run_worker_raw(
+    entrypoint: impl AsRef<Path>,
+    ops: &RawWorkerTable,
+) -> Result<Outcome, Error> {
+    let entrypoint = to_cstring(entrypoint.as_ref().as_os_str(), "worker entrypoint")?;
+    // `RawWorkerTable` and `RawWorkerOps` are the same `#[repr(C)]` layout: the same three fields, in
+    // the same order, with the same function-pointer types. `size_of` is asserted at compile time so a
+    // later field added to one and not the other is a build error rather than a misread table.
+    const _: () =
+        assert!(std::mem::size_of::<RawWorkerTable>() == std::mem::size_of::<RawWorkerOps>());
+    // SAFETY: equal size and field layout, both `#[repr(C)]`.
+    let raw = unsafe { &*(ops as *const RawWorkerTable as *const RawWorkerOps) };
+    let code = shim::worker_run(entrypoint.as_ptr(), raw);
     match code {
         rc::NO_ENGINE => Err(Error::NoEngine),
         rc::NOT_ATTACHED => Err(Error::NotAttached),
