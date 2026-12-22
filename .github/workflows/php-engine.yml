@@ -352,18 +352,19 @@ jobs:
       - name: The module builds against the NTS engine and reports itself NTS
         # The module no longer refuses an NTS SDK (commit 9eacb09): ZTS backs `embedded_language`,
         # NTS backs `embedded_prefork`, and the host picks the loader per backend kind. So the
-        # expected result here is a *successful* build whose identity says `zts=0` — the check this
-        # replaced asserted the old refusal, and failed for the right reason (the module built).
+        # module must *build* here and its own report must say `zts=0`. `direct_load` is the
+        # embedded_language path and refuses an NTS engine at the start step by design — after it
+        # has printed the identity line — so the exit code is not the assertion; the identity is.
         env:
           VOLUCER_REQUIRE_PHP: "1"
         run: |
           cargo build -p volucer-php-module --release --lib
           if ($LASTEXITCODE -ne 0) { throw "the module did not build against the NTS SDK" }
-          $out = (cargo run -p volucer-php-module --release --example direct_load) -join "`n"
+          $out = (cargo run -p volucer-php-module --release --example direct_load 2>&1) -join "`n"
           Write-Host $out
-          if ($LASTEXITCODE -ne 0) { throw "direct_load failed on the NTS module" }
-          if ($out -notmatch 'linked=1') { throw "the module is a stub" }
-          if ($out -notmatch 'zts=0') { throw "the module loaded an NTS SDK but does not report zts=0" }
+          if ($out -notmatch 'linked=1, zts=0') {
+            throw "the module built against the NTS SDK but does not report linked=1, zts=0"
+          }
 
   serve:
     # `--serve` needs `fork()`, so this job is Linux-only by nature rather than by preference. Windows
@@ -417,7 +418,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release -p volucer-php-ffi --features host,serve --bin volucer-php-host
-          output=$(./target/release/volucer-php-host --serve --listen "unix:$RUNNER_TEMP/never.sock" 2>&1 || true)
+          # `--serve-mode per-request` with no `--script` is the one combination that parses without
+          # a script file: the default mode is `resident`, and that one refuses at parse time without
+          # `--script` ("--serve-mode resident needs --script"), which is what this step printed
+          # before the flag was added — a usage error rather than the engine decision under test.
+          output=$(./target/release/volucer-php-host --serve --serve-mode per-request \
+            --listen "unix:$RUNNER_TEMP/never.sock" 2>&1 || true)
           echo "$output"
           # This SDK is NTS, so the correct outcome is a successful start. If a ZTS engine were ever
           # wired in here, the refusal is what must appear -- and `ready` must never come first.
