@@ -5,9 +5,10 @@
 //! starts, and then behaves incorrectly because the headers and the engine disagreed about thread
 //! safety or about the version.
 //!
-//! # The three layouts that exist
+//! # The layouts that exist
 //!
-//! **`ephpm`** — the tarball published by `github.com/ephpm/php-sdk`:
+//! **`nested-include`** — headers under `include/php/`, the shape static-php-cli's
+//! `--build-embed` tarballs use:
 //!
 //! ```text
 //! include/php/{main,Zend,TSRM,sapi}/…    headers
@@ -45,11 +46,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Which producer's layout an SDK directory uses.
+/// Which layout an SDK directory uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
-    /// `github.com/ephpm/php-sdk`: headers under `include/php`.
-    Ephpm,
+    /// Headers nested under `include/php/` rather than directly under `include/`.
+    NestedInclude,
     /// A Unix build laid out as `include/` plus `lib/libphp.{a,so}` — what
     /// `./configure --enable-embed` followed by a staged install produces.
     UnixDevel,
@@ -145,7 +146,7 @@ impl ThreadSafety {
 pub struct Sdk {
     /// The directory the SDK was found in.
     pub root: PathBuf,
-    /// Which producer's layout this is.
+    /// Which layout this SDK directory uses.
     pub layout: Layout,
     /// The header directory, the one that contains `main/` and `Zend/`.
     pub include_dir: PathBuf,
@@ -299,7 +300,7 @@ fn header_module_api(include_dir: &Path) -> Option<u32> {
 }
 
 /// Whether `config.w32.h` or `CONFIGURE_COMMAND` says the headers are thread safe.
-/// php-sdk's own Windows builds pass `--enable-zts`; windows.php.net's win32 configure defaults to
+/// A build that passes `--enable-zts` says so; windows.php.net's win32 configure defaults to
 /// thread safe and passes no flag at all, which is why "no flag" means ZTS there and not "unknown".
 /// A `--disable-zts` is the only unambiguous NTS signal in that file.
 fn header_thread_safety(include_dir: &Path) -> ThreadSafety {
@@ -403,7 +404,7 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
         });
     }
 
-    // Headers: an `include/php` level (php-sdk) or `include` directly (windows.php.net).
+    // Headers: an `include/php` level (nested-include) or `include` directly.
     let (include_dir, layout) = if root
         .join("include")
         .join("php")
@@ -411,7 +412,7 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
         .join("php.h")
         .is_file()
     {
-        (root.join("include").join("php"), Layout::Ephpm)
+        (root.join("include").join("php"), Layout::NestedInclude)
     } else if root.join("include").join("main").join("php.h").is_file() {
         (root.join("include"), Layout::WindowsDevel)
     } else {
@@ -423,9 +424,10 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
     let header_version = header_version(&include_dir)?;
 
     // The embed library. `libphp.a` is a static Unix build and `libphp.so` a shared one;
-    // `php8embed.lib` sits at the root of a Windows release zip and under `lib/` in the php-sdk
-    // tarball. `--enable-embed=shared` is what a distribution-hosted Linux build produces, because
-    // `libphp.a` requires static archives of every PHP dependency, so both Unix names are expected.
+    // `php8embed.lib` sits at the root of a Windows release zip and under `lib/` in the
+    // nested-include layout. `--enable-embed=shared` is what a distribution-hosted Linux build
+    // produces, because `libphp.a` requires static archives of every PHP dependency, so both Unix
+    // names are expected.
     let embed_candidates = [
         root.join("lib").join("libphp.a"),
         root.join("lib").join("libphp.so"),
@@ -484,8 +486,8 @@ pub fn inspect(root: &Path) -> Result<Sdk, SdkError> {
 
     // A devel pack alone has headers and the import library but never the embed archive; the check
     // above already refused it, so this only distinguishes the useful Windows shape.
-    let layout = if layout == Layout::Ephpm {
-        Layout::Ephpm
+    let layout = if layout == Layout::NestedInclude {
+        Layout::NestedInclude
     } else if engine_dll.is_some() {
         Layout::WindowsDevel
     } else {
@@ -661,8 +663,8 @@ mod tests {
         format!("/* generated */\n#define PHP_MAJOR_VERSION 8\n#define PHP_VERSION \"{version}\"\n")
     }
 
-    /// The ePHPm tarball shape: `include/php/...` and `lib/libphp.a`.
-    fn ephpm_sdk(root: &Path, version: &str, zts: bool) {
+    /// The nested-include shape: `include/php/...` and `lib/libphp.a`.
+    fn nested_include_sdk(root: &Path, version: &str, zts: bool) {
         write(&root.join("include/php/main/php.h"), "#pragma once\n");
         write(
             &root.join("include/php/main/php_version.h"),
@@ -708,12 +710,12 @@ mod tests {
     }
 
     #[test]
-    fn the_ephpm_tarball_layout_is_recognised() {
-        let root = scratch("ephpm");
-        ephpm_sdk(&root, "8.5.12", true);
+    fn the_nested_include_layout_is_recognised() {
+        let root = scratch("nested-include");
+        nested_include_sdk(&root, "8.5.12", true);
 
         let sdk = inspect(&root).unwrap();
-        assert_eq!(sdk.layout, Layout::Ephpm);
+        assert_eq!(sdk.layout, Layout::NestedInclude);
         assert_eq!(sdk.header_version, "8.5.12");
         assert_eq!(sdk.thread_safety, ThreadSafety::Zts);
         assert!(sdk.embed_lib.ends_with("libphp.a"));
@@ -853,7 +855,7 @@ mod tests {
     #[test]
     fn a_consistent_nts_unix_tree_is_a_usable_sdk() {
         let root = scratch("nts-unix");
-        ephpm_sdk(&root, "8.5.12", false);
+        nested_include_sdk(&root, "8.5.12", false);
 
         let sdk = inspect(&root).unwrap();
         assert_eq!(sdk.thread_safety, ThreadSafety::Nts);
@@ -920,7 +922,7 @@ mod tests {
     #[test]
     fn the_include_directories_are_the_five_php_expects() {
         let root = scratch("includes");
-        ephpm_sdk(&root, "8.5.12", true);
+        nested_include_sdk(&root, "8.5.12", true);
         let sdk = inspect(&root).unwrap();
         let dirs = sdk.include_dirs();
         assert_eq!(dirs.len(), 5);
@@ -932,14 +934,14 @@ mod tests {
 
     #[test]
     fn a_static_build_wants_the_static_tsrm_cache_and_a_shared_one_must_not() {
-        let ephpm = scratch("static-cache");
-        ephpm_sdk(&ephpm, "8.5.12", true);
-        let static_sdk = inspect(&ephpm).unwrap();
+        let nested = scratch("static-cache");
+        nested_include_sdk(&nested, "8.5.12", true);
+        let static_sdk = inspect(&nested).unwrap();
         assert_eq!(static_sdk.linkage, Linkage::Static);
         assert!(static_sdk
             .defines()
             .contains(&"ZEND_ENABLE_STATIC_TSRMLS_CACHE=1".to_string()));
-        let _ = std::fs::remove_dir_all(&ephpm);
+        let _ = std::fs::remove_dir_all(&nested);
 
         let windows = scratch("shared-cache");
         windows_zip(&windows, "8.5.13", "--enable-snapshot-build");

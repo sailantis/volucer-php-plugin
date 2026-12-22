@@ -222,7 +222,7 @@ library — which is a different artifact from a PHP runtime.
 
 The `volucer-php-sdk` crate knows three layouts and validates whichever it finds:
 
-**`ephpm`** — the tarball from `github.com/ephpm/php-sdk`:
+**`nested-include`** — headers under `include/php/`, the shape a static-php-cli `--build-embed` tarball has:
 
 ```
 include/php/{main,Zend,TSRM,sapi}/…    headers
@@ -299,25 +299,28 @@ Each one catches a mistake that compiles:
 | NASM, on x86-64 Linux | `aws-lc-sys` assembles its crypto |
 | The SDK's static dependency archives | `libssl`, `libcrypto`, `libxml2`, ICU, zlib, in dependency order |
 
-**`libclang` is not on the critical path.** Volucer's Rust side calls 57 small `ephpm_*` C functions
-and exactly two PHP ones (`php_embed_init`, `php_embed_shutdown`); every Zend struct access lives in
-the C wrapper. Those two signatures are written by hand, so `bindgen` — and its `libclang`
-requirement — can be avoided entirely for the functions the plugin needs. That is a deliberate
-simplification over copying ePHPm's binding setup, whose allowlist exists for its much larger CLI
-surface.
+**`libclang` is not on the critical path.** Volucer's Rust side calls 28 small `vphp_*` C functions
+and no PHP function directly; every Zend struct access lives in the C wrapper. Those signatures are
+written by hand, so `bindgen` — and its `libclang` requirement — can be avoided entirely for the
+functions the plugin needs.
 
 ### Where the SDK comes from
 
+On Unix, build one from a php.net release tarball with `scripts/build-php-sdk.sh` (see
+[Building one from source](#building-one-from-source)):
+
 ```sh
-# inside a checkout of github.com/ephpm/ephpm
-cargo xtask php-sdk 8.5
-export PHP_SDK_PATH="$PWD/php-sdk/8.5.12-linux-x86_64-gnu"
+scripts/build-php-sdk.sh ~/php-8.5.13 ~/php-sdk-8.5.13 shared zts
+export PHP_SDK_PATH="$HOME/php-sdk-8.5.13"
 ```
 
-The release assets are on `github.com/ephpm/php-sdk`. On Windows, the two upstream zips are a runtime
-and a devel pack, and neither is an SDK on its own — one has the engine without headers, the other
-headers without an engine. Merge them with the script, which verifies both against the publisher's
-`releases.json` and refuses a mismatched version or an NTS pack:
+A prebuilt tarball in the `nested-include` layout works the same way — unpack it and point
+`PHP_SDK_PATH` at the directory.
+
+On Windows, the two upstream zips are a runtime and a devel pack, and neither is an SDK on its own —
+one has the engine without headers, the other headers without an engine. Merge them with the script,
+which verifies both against the publisher's `releases.json` and refuses a mismatched version or an
+NTS pack:
 
 ```powershell
 ./scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13
@@ -538,9 +541,8 @@ therefore:
 - **C** owns the SAPI callbacks, the request lifecycle ordering, and the `zend_try` boundary.
 - **Rust** owns thread pools, queueing, deadlines, buffers, recycling and the protocol.
 
-This is the structure [ePHPm's `ephpm-php` crate](https://github.com/ephpm/ephpm/tree/main/crates/ephpm-php)
-uses, and it is the one this plugin should follow. ePHPm is a reference, not a dependency: its KV,
-database, WebSocket and middleware subsystems are unrelated to what Volucer needs.
+That split is the whole design: the C half is the only place that touches Zend's macros and globals,
+and the Rust half never sees a Zend structure.
 
 ### ZTS *or* NTS, and which artifact may have which
 
@@ -960,14 +962,11 @@ SIGSEGV in the monitor. `vphp_thread_attach` is also idempotent per thread now: 
 attaches twice at start (`Engine::start` and the ABI), and the second call used to take a second slot
 so the table never emptied and the monitor never stopped.
 
-This is a **known limitation, not an undiscovered upstream bug**, and `ephpm` reached it
-independently: its wrapper neuters `zend_set_timeout` via GNU ld `--wrap` and its entire
-native-timeout test file is `#![cfg(php_max_exec_timers)]`, i.e. **empty on macOS and Windows**, where
-the HTTP-layer timeout is the only ceiling. Two things follow. A host's own `max_execution_time` no
-longer limits anything here — `Request::timeout` is the only budget, because a process-wide timer
-cannot describe concurrent requests. And this plugin can offer a per-request budget on Darwin where
-ephpm offers none, which is precisely the "thread-safe signal forwarding layer" ephpm's wrapper lists
-as future work.
+This is a **known limitation of PHP's own timer on macOS and Windows**, not an undiscovered upstream
+bug: `zend_set_timeout` is process-wide there, so a per-request budget cannot be built on it. Two
+things follow. A host's own `max_execution_time` no longer limits anything here — `Request::timeout`
+is the only budget, because a process-wide timer cannot describe concurrent requests. And this plugin
+still offers a per-request budget on Darwin and Windows, where PHP's timer alone cannot express one.
 
 **`-Wl,--export-dynamic` does not exist on Darwin**, and `ld64` rejects it outright
 (`ld: unknown option`). The Darwin spelling is `-export_dynamic`; `crates/volucer-php-ffi/build.rs` now
