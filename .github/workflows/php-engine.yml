@@ -358,6 +358,13 @@ jobs:
         env:
           VOLUCER_REQUIRE_PHP: "1"
         run: |
+          # `direct_load` exits 1 on an NTS engine by design, and pwsh 7.4 turns a native non-zero
+          # exit into a terminating error when stderr is captured (`2>&1`). The exit code is not the
+          # observation here — the printed identity is — so the native-error preference is off.
+          $ErrorActionPreference = 'Continue'
+          if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
           cargo build -p volucer-php-module --release --lib
           if ($LASTEXITCODE -ne 0) { throw "the module did not build against the NTS SDK" }
           $out = (cargo run -p volucer-php-module --release --example direct_load 2>&1) -join "`n"
@@ -365,6 +372,11 @@ jobs:
           if ($out -notmatch 'linked=1, zts=0') {
             throw "the module built against the NTS SDK but does not report linked=1, zts=0"
           }
+          # `direct_load`'s exit 1 is the expected outcome for an NTS build (it refuses the
+          # embedded_language start), and the runner fails the step on the last native exit code if
+          # it stays set. The assertions above are the result.
+          $global:LASTEXITCODE = 0
+          exit 0
 
   serve:
     # `--serve` needs `fork()`, so this job is Linux-only by nature rather than by preference. Windows
