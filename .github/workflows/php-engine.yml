@@ -349,19 +349,21 @@ jobs:
           cargo test -p volucer-php-ffi --release --features host --test engine
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      - name: The module refuses an NTS engine
-        # The other half of the rule, and it must be a *build* failure rather than a runtime surprise.
-        # Asserted by looking for the refusal rather than for "it did not compile": a typo in the SDK
-        # path would also fail the build, and that would pass this check while proving nothing.
+      - name: The module builds against the NTS engine and reports itself NTS
+        # The module no longer refuses an NTS SDK (commit 9eacb09): ZTS backs `embedded_language`,
+        # NTS backs `embedded_prefork`, and the host picks the loader per backend kind. So the
+        # expected result here is a *successful* build whose identity says `zts=0` — the check this
+        # replaced asserted the old refusal, and failed for the right reason (the module built).
+        env:
+          VOLUCER_REQUIRE_PHP: "1"
         run: |
-          $output = (cargo build -p volucer-php-module --release 2>&1) -join "`n"
-          Write-Host $output
-          if ($LASTEXITCODE -eq 0) {
-            throw "a loadable module was built against an NTS SDK; concurrent lanes would share one executor"
-          }
-          if ($output -notmatch 'loadable module serves concurrent lanes') {
-            throw "the module build failed for some other reason, which this check cannot distinguish from the refusal it wants"
-          }
+          cargo build -p volucer-php-module --release --lib
+          if ($LASTEXITCODE -ne 0) { throw "the module did not build against the NTS SDK" }
+          $out = (cargo run -p volucer-php-module --release --example direct_load) -join "`n"
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "direct_load failed on the NTS module" }
+          if ($out -notmatch 'linked=1') { throw "the module is a stub" }
+          if ($out -notmatch 'zts=0') { throw "the module loaded an NTS SDK but does not report zts=0" }
 
   serve:
     # `--serve` needs `fork()`, so this job is Linux-only by nature rather than by preference. Windows
@@ -377,6 +379,18 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: Swatinem/rust-cache@v2
+
+      # This job runs on a GitHub-hosted runner, which has no PHP development packages: the
+      # `build-php-sdk.sh` dependency check found `libonig-dev libzip-dev libpng-dev
+      # libcurl4-openssl-dev` missing and exited 1 before configuring anything. The `release`
+      # workflow installs the same list for its own hosted Linux builds.
+      - name: Install PHP build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev \
+            libssl-dev libcurl4-openssl-dev pkg-config gcc g++ make
 
       - name: Assemble the NTS embed SDK
         id: sdk
