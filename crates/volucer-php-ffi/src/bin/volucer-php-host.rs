@@ -58,8 +58,14 @@ fn run() -> Result<(), String> {
     let mut workers_hint = None;
     let mut config = Config::default();
     // Read in `--serve` mode only. Parsed in every build so an operator who passes it does not get
-    // "unknown argument" from a build that simply cannot use it.
-    let mut requested_mode = None;
+    // "unknown argument" from a build that simply cannot use it. The `ServeMode` type lives behind
+    // `serve`, which is Unix-only, so a build without it parses nothing and `--serve` refuses with
+    // `serve_unavailable_reason()` before the mode is ever read.
+    #[cfg(all(unix, feature = "serve"))]
+    let mut requested_mode: Option<volucer_php_ffi::serve::ServeMode> = None;
+    #[cfg(not(all(unix, feature = "serve")))]
+    #[allow(unused_variables)]
+    let requested_mode: Option<()> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -68,10 +74,18 @@ fn run() -> Result<(), String> {
                 let value = args
                     .next()
                     .ok_or("--serve-mode needs resident or per-request")?;
-                let parsed = volucer_php_ffi::serve::ServeMode::parse(&value).ok_or_else(|| {
-                    format!("--serve-mode {value:?} is not `resident` or `per-request`")
-                })?;
-                requested_mode = Some(parsed);
+                #[cfg(all(unix, feature = "serve"))]
+                {
+                    let parsed =
+                        volucer_php_ffi::serve::ServeMode::parse(&value).ok_or_else(|| {
+                            format!("--serve-mode {value:?} is not `resident` or `per-request`")
+                        })?;
+                    requested_mode = Some(parsed);
+                }
+                #[cfg(not(all(unix, feature = "serve")))]
+                {
+                    let _ = value;
+                }
             }
             "--workers" | "-w" => {
                 // Accepted and *deliberately ignored*: the number of children is decided by how many

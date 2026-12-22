@@ -272,6 +272,9 @@ static void vphp_unlock_ini(void) { ReleaseSRWLockExclusive(&g_ini_lock); }
 static SRWLOCK g_engine_lock = SRWLOCK_INIT;
 static void vphp_lock_engine(void)   { AcquireSRWLockExclusive(&g_engine_lock); }
 static void vphp_unlock_engine(void) { ReleaseSRWLockExclusive(&g_engine_lock); }
+static SRWLOCK g_monitor_lock = SRWLOCK_INIT;
+static void vphp_lock_monitor(void)   { AcquireSRWLockExclusive(&g_monitor_lock); }
+static void vphp_unlock_monitor(void) { ReleaseSRWLockExclusive(&g_monitor_lock); }
 #else
 #  include <pthread.h>
 static pthread_mutex_t g_ini_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -280,6 +283,12 @@ static void vphp_unlock_ini(void) { pthread_mutex_unlock(&g_ini_lock); }
 static pthread_mutex_t g_engine_lock = PTHREAD_MUTEX_INITIALIZER;
 static void vphp_lock_engine(void)   { pthread_mutex_lock(&g_engine_lock); }
 static void vphp_unlock_engine(void) { pthread_mutex_unlock(&g_engine_lock); }
+/* Serialises starting and stopping the deadline monitor. Never taken by the monitor itself, so a
+ * stop may hold it across the join without deadlocking. Order where both are held: monitor first,
+ * then engine. */
+static pthread_mutex_t g_monitor_lock = PTHREAD_MUTEX_INITIALIZER;
+static void vphp_lock_monitor(void)   { pthread_mutex_lock(&g_monitor_lock); }
+static void vphp_unlock_monitor(void) { pthread_mutex_unlock(&g_monitor_lock); }
 #endif
 
 /* ---------------------------------------------------------- request timeouts
@@ -369,7 +378,15 @@ static int vphp_nts_deadline_slot = -1;   /* always -1: no slot under NTS */
 static vphp_deadline_slot g_deadline_slots[VPHP_MAX_ENGINE_THREADS];
 ZEND_TLS int g_deadline_slot = -1;   /* this thread's slot, or -1 */
 static int g_monitor_running;
-static int g_monitor_started;
+/* Set by vphp_stop_monitor(): the monitor leaves its loop, and the join in vphp_stop_monitor()
+ * waits for it to actually be gone. */
+static int g_monitor_stop;
+static int g_monitor_live;              /* a thread exists and has not been joined */
+#if defined(_WIN32)
+static HANDLE g_monitor_thread;
+#else
+static pthread_t g_monitor_thread;
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -407,15 +424,20 @@ static zend_long vphp_now_ms(void) {
 static void vphp_deadline_wait(zend_long wake_at) {
 #if defined(_WIN32)
     vphp_lock_engine();
-    zend_long now = vphp_now_ms();
-    DWORD millis = wake_at > now ? (DWORD)(wake_at - now) : 0;
-    SleepConditionVariableSRW(&g_deadline_cv, &g_engine_lock, millis, 0);
+    for (;;) {
+        zend_long now = vphp_now_ms();
+        if (!g_monitor_running || g_monitor_stop || now >= wake_at) {
+            break;
+        }
+        DWORD millis = wake_at > now ? (DWORD)(wake_at - now) : 0;
+        SleepConditionVariableSRW(&g_deadline_cv, &g_engine_lock, millis, 0);
+    }
     vphp_unlock_engine();
 #else
     for (;;) {
         vphp_lock_engine();
         zend_long now = vphp_now_ms();
-        if (!g_monitor_running || now >= wake_at) {
+        if (!g_monitor_running || g_monitor_stop || now >= wake_at) {
             vphp_unlock_engine();
             return;
         }
@@ -503,39 +525,89 @@ static void vphp_deadline_scan(void) {
 static DWORD WINAPI vphp_deadline_monitor(LPVOID arg) {
     (void)arg;
     for (;;) {
+        vphp_lock_engine();
+        int stop = g_monitor_stop;
+        vphp_unlock_engine();
+        if (stop) {
+            break;
+        }
         vphp_deadline_scan();
     }
     return 0;
-}
-static void vphp_start_monitor(void) {
-    HANDLE thread = CreateThread(NULL, 0, vphp_deadline_monitor, NULL, 0, NULL);
-    if (thread != NULL) {
-        CloseHandle(thread);
-        g_monitor_running = 1;
-    }
 }
 #else
 static void *vphp_deadline_monitor(void *arg) {
     (void)arg;
     for (;;) {
+        vphp_lock_engine();
+        int stop = g_monitor_stop;
+        vphp_unlock_engine();
+        if (stop) {
+            break;
+        }
         vphp_deadline_scan();
     }
     return NULL;
 }
+#endif
+
+/* Start the monitor. Called with both the monitor and the engine lock held, so no concurrent
+ * stop can observe a half-started thread.
+ *
+ * **The thread is joinable and is stopped when the last lane unregisters.** It used to be
+ * detached and left running for the life of the process, and that is a crash as soon as a host
+ * unloads the module: a test (or a host that opens the plugin, detaches, and drops the library)
+ * `dlclose`s `libvolucer_php.so` while the monitor is asleep in `pthread_cond_timedwait` inside
+ * its text. The next wakeup then executes unmapped code — measured as a SIGSEGV in the monitor
+ * thread after every response had already been printed, which is why the `extension_crash`
+ * suite failed on Linux while Windows passed (the Windows job's DLL is not unloaded). */
 static void vphp_start_monitor(void) {
+    g_monitor_stop = 0;
+#if defined(_WIN32)
+    HANDLE thread = CreateThread(NULL, 0, vphp_deadline_monitor, NULL, 0, NULL);
+    if (thread != NULL) {
+        g_monitor_thread = thread;
+        g_monitor_running = 1;
+        g_monitor_live = 1;
+    }
+#else
     pthread_t thread;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    /* Detached, and not joined at shutdown: the monitor ends with the process. A join
-     * would need a stop flag and an ordering with engine_stop that buys nothing -- the
-     * engine cannot outlive the process that hosts it. */
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&thread, &attr, vphp_deadline_monitor, NULL) == 0) {
+        g_monitor_thread = thread;
         g_monitor_running = 1;
+        g_monitor_live = 1;
     }
     pthread_attr_destroy(&attr);
-}
 #endif
+}
+
+/* Stop and join the monitor. Called with the monitor lock held and the engine lock NOT held:
+ * the join waits for a thread that takes the engine lock, so holding it here would deadlock. */
+static void vphp_stop_monitor_locked(void) {
+    if (!g_monitor_live) {
+        return;
+    }
+    vphp_lock_engine();
+    g_monitor_stop = 1;
+    g_monitor_running = 0;
+#if defined(_WIN32)
+    WakeAllConditionVariable(&g_deadline_cv);
+#else
+    pthread_cond_broadcast(&g_deadline_cv);
+#endif
+    vphp_unlock_engine();
+#if defined(_WIN32)
+    WaitForSingleObject(g_monitor_thread, INFINITE);
+    CloseHandle(g_monitor_thread);
+    g_monitor_thread = NULL;
+#else
+    pthread_join(g_monitor_thread, NULL);
+    g_monitor_thread = (pthread_t)0;
+#endif
+    g_monitor_live = 0;
+}
 
 #endif  /* ZTS */
 
@@ -568,13 +640,30 @@ static int vphp_deadline_register(void) {
     if (eg == NULL) {
         return -1;
     }
+    /* Monitor lock first: it serialises "start the thread" against "the last unregister
+     * stopped it", and it is the lock the joiner holds. Lock order everywhere is
+     * monitor, then engine. */
+    vphp_lock_monitor();
     vphp_lock_engine();
-    if (!g_monitor_started) {
-        g_monitor_started = 1;
+    /* **Idempotent per thread, matched by the globals pointer rather than by the TLS index.**
+     * `vphp_thread_attach()` runs more than once for one thread — `Engine::start()` attaches the
+     * engine thread and the host attaches the same thread again through the ABI — and each call
+     * used to take a *second* slot for the same executor globals. The table then never emptied on
+     * detach, so the monitor was never stopped and a host that unloaded the module crashed in the
+     * still-running thread. Matching `eg` rather than trusting `g_deadline_slot` also covers a
+     * stale TLS index after `vphp_engine_stop()` cleared the table under a lane thread. */
+    if (g_deadline_slot >= 0 && g_deadline_slot < VPHP_MAX_ENGINE_THREADS
+        && g_deadline_slots[g_deadline_slot].eg == eg) {
+        vphp_unlock_engine();
+        vphp_unlock_monitor();
+        return 0;
+    }
+    if (!g_monitor_live) {
         vphp_start_monitor();
     }
     if (!g_monitor_running) {
         vphp_unlock_engine();
+        vphp_unlock_monitor();
         return -1;
     }
     int slot = -1;
@@ -587,6 +676,7 @@ static int vphp_deadline_register(void) {
         }
     }
     vphp_unlock_engine();
+    vphp_unlock_monitor();
     g_deadline_slot = slot;
     return slot < 0 ? -1 : 0;
 #endif
@@ -594,31 +684,52 @@ static int vphp_deadline_register(void) {
 
 /* Give the slot back. Called from vphp_thread_detach(), and from vphp_engine_stop() for
  * the engine thread; it must disarm first, because a stale pointer to freed globals
- * would be written by the monitor. Idempotent, which the stop path relies on. */
+ * would be written by the monitor. Idempotent, which the stop path relies on.
+ *
+ * When this was the last slot, the monitor is stopped and joined. The module can then be
+ * unloaded (`dlclose`/`FreeLibrary`) without a thread still executing in its text — see the
+ * note on vphp_start_monitor. */
 static void vphp_deadline_unregister(void) {
 #ifdef ZTS
     if (g_deadline_slot < 0) {
         return;
     }
+    vphp_lock_monitor();
     vphp_lock_engine();
     g_deadline_slots[g_deadline_slot].eg = NULL;
     g_deadline_slots[g_deadline_slot].deadline_ms = 0;
+    int remaining = 0;
+    for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
+        if (g_deadline_slots[i].eg != NULL) {
+            remaining++;
+        }
+    }
     vphp_unlock_engine();
+    if (remaining == 0) {
+        vphp_stop_monitor_locked();
+    }
+    vphp_unlock_monitor();
     g_deadline_slot = -1;
 #endif
 }
 
 /* Drop every slot. Called from vphp_engine_stop(): after `php_module_shutdown()` has
  * released the TSRM table, no slot in the process points at anything that still exists,
- * including any lane whose `Thread` token is still alive in the host. */
+ * including any lane whose `Thread` token is still alive in the host.
+ *
+ * The monitor is stopped here too, so a host that stops the engine can unload the module,
+ * and a restart starts a fresh monitor thread on the next attach. */
 static void vphp_deadline_release_all(void) {
 #ifdef ZTS
+    vphp_lock_monitor();
     vphp_lock_engine();
     for (int i = 0; i < VPHP_MAX_ENGINE_THREADS; i++) {
         g_deadline_slots[i].eg = NULL;
         g_deadline_slots[i].deadline_ms = 0;
     }
     vphp_unlock_engine();
+    vphp_stop_monitor_locked();
+    vphp_unlock_monitor();
     g_deadline_slot = -1;
 #endif
 }

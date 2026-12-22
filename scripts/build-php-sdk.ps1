@@ -40,10 +40,10 @@
     runtime zip compiles and then desynchronises the TSRM cache.
 
 .EXAMPLE
-    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13-zts
+    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.14-zts
 
 .EXAMPLE
-    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.13-nts -Nts
+    pwsh -File scripts/build-php-sdk.ps1 -Dest C:\php-sdk\8.5.14-nts -Nts
 
 .NOTES
     The thread-safety marker is the *only* thing distinguishing the two runtime zips by content, and
@@ -59,7 +59,7 @@ param(
 
     # Written out rather than defaulted from $PinnedVersion below: parameter binding runs before the
     # body, so a reference to a script variable there would be unbound.
-    [string] $Version = '8.5.13',
+    [string] $Version = '8.5.14',
 
     [switch] $Force,
 
@@ -74,7 +74,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 # The version the tests were validated against. Kept as a separate constant so a caller passing
 # -Version can be told it is running something else.
-$PinnedVersion = '8.5.13'
+$PinnedVersion = '8.5.14'
 
 $BaseUrl = 'https://downloads.php.net/~windows/releases'
 # MSVC toolset tag used by windows.php.net for PHP 8.5 (Visual Studio 17 / v143). It is part of the

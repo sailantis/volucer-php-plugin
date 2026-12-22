@@ -811,6 +811,29 @@ verifying both downloads against the publisher's `releases.json` and refusing to
 version or an NTS devel pack. Because the runner is GitHub-hosted, this job *does* run on
 `pull_request`; the Linux job is job-level gated so it never does.
 
+## Releasing: plugin packages on GitHub Releases
+
+A tag `v*` on this repository runs `.github/workflows/release.yml`, which builds the installable
+packages and attaches them to a GitHub Release. Until the OBS `volucer-php-plugin` package has a PHP
+SDK to build against (OBS build VMs have no network), this is the distribution channel.
+
+- The tag is the Volucer release the plugin pins (`v0.10.0-rc.3`): a preflight step refuses a tag
+  that is not the `volucer-module` `tag =` in `Cargo.toml`, so the two names cannot drift.
+- Matrix: PHP `8.5.14` (both SDKs are built from source in the job — `ubuntu-latest`,
+  `ubuntu-24.04-arm` and `windows-2022`), flavours `zts` and `nts`.
+- Each package is a directory `php-8.5.14-<flavour>/` assembled by `examples/package`: `plugin.toml`,
+  `volucer_php.so`/`.dll`, `libphp.so`/`php8ts.dll`, and for `nts` the `volucer-php-host` executable,
+  with `SUMS` over all of it. Archives are named
+  `volucer-php-<php>-<flavour>-<target>.tar.gz` (Linux) or `.zip` (Windows), with a `.sha256` beside
+  each.
+- The release is created as a draft, then a `verify` job downloads the published assets, checks the
+  checksums, unpacks every archive into its own directory, runs
+  `volucer-plugin install verify` on each package, and checks the manifest fields and the NTS host's
+  `$ORIGIN` runpath (running the x86_64 host from the package with no `LD_LIBRARY_PATH`). Only then
+  does `publish` flip the draft to a release. A suffix (`-rc.3`) marks it a pre-release.
+- `volucer-plugin install install <package-dir> /opt/volucer/plugins` is the operator step; the
+  installed directory is named from the manifest's `runtime` (`php-8.5.14`).
+
 Two Windows details the job has to get right, both measured:
 
 - **The engine directory must be on `PATH`.** The host links `php8ts.dll` as a shared object, and
@@ -823,7 +846,7 @@ Two Windows details the job has to get right, both measured:
 
 Two limits are worth stating rather than discovering:
 
-- **One PHP version per platform.** Both matrices build `8.5.13`. Side-by-side versions are the point
+- **One PHP version per platform.** Both matrices build `8.5.14`. Side-by-side versions are the point
   of the packaging phase, which is what will widen it.
 - **CI runs Linux and Windows; macOS is measured but not scheduled.** macOS has no scheduled engine
   run, because the only Mac available is a developer machine rather than a runner. It is no longer
@@ -886,6 +909,15 @@ globals, which is what PHP's Windows `tq_timer_cb` does. The fatal message, the 
 Two tests in `tests/engine.rs` pin it, and both were sabotage-verified by restoring
 `zend_set_timeout()`: `a_deadline_fires_while_other_requests_are_running` and
 `a_timeout_is_delivered_only_to_the_request_that_armed_it`.
+
+**The monitor thread's lifetime is the engine's, not the process's.** It is joinable and is stopped
+when the last lane unregisters (or the engine stops), because a host may unload the module — the
+`extension_crash` child detaches and drops `LoadedModule`, whose `dlclose` unmaps the shim's text —
+and a detached thread still asleep in `pthread_cond_timedwait` inside that text segfaults on its next
+wakeup. That was the Linux `extension_crash` failure: the response printed, then the process died of
+SIGSEGV in the monitor. `vphp_thread_attach` is also idempotent per thread now: the engine thread
+attaches twice at start (`Engine::start` and the ABI), and the second call used to take a second slot
+so the table never emptied and the monitor never stopped.
 
 This is a **known limitation, not an undiscovered upstream bug**, and `ephpm` reached it
 independently: its wrapper neuters `zend_set_timeout` via GNU ld `--wrap` and its entire

@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.13"]
+        php: ["8.5.14"]
     steps:
       - uses: actions/checkout@v7
 
@@ -72,14 +72,20 @@ jobs:
           else
             src_root="${PHP_SRC_ROOT:-$HOME/php-src}"
             src="$src_root/php-${{ matrix.php }}"
-            if [ ! -f "$src/configure" ]; then
-              echo "::error::no PHP source at $src and no SDK at $sdk."
-              echo "::error::This job does not download PHP: unpack the php-${{ matrix.php }} tarball under PHP_SRC_ROOT."
-              exit 1
-            fi
-            # configure runs in the source tree, so build from a copy to keep the tree reusable.
             work="$(mktemp -d)"
             trap 'rm -rf "$work"' EXIT
+            if [ ! -f "$src/configure" ]; then
+              # No prepared source tree for this patch release (the runner keeps one per PHP
+              # release, so a version bump lands here): fetch the official tarball, the way the
+              # `serve` job does. Without this a patch bump made the job fail on a missing
+              # directory rather than on the code it is meant to test.
+              echo "no PHP source at $src; downloading php-${{ matrix.php }}.tar.gz"
+              mkdir -p "$src"
+              curl -fsSL "https://www.php.net/distributions/php-${{ matrix.php }}.tar.gz" \
+                -o "$work/php.tar.gz"
+              tar xzf "$work/php.tar.gz" -C "$src" --strip-components=1
+            fi
+            # configure runs in the source tree, so build from a copy to keep the tree reusable.
             cp -a "$src" "$work/php"
             mkdir -p "$root"
             ./scripts/build-php-sdk.sh "$work/php" "$sdk" shared
@@ -169,7 +175,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.13"]
+        php: ["8.5.14"]
     steps:
       - uses: actions/checkout@v7
 
@@ -290,7 +296,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.13"]
+        php: ["8.5.14"]
     steps:
       - uses: actions/checkout@v7
 
@@ -366,7 +372,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.13"]
+        php: ["8.5.14"]
     steps:
       - uses: actions/checkout@v7
 

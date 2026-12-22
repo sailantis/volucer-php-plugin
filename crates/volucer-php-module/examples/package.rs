@@ -142,11 +142,23 @@ fn run() -> Result<(), String> {
             module.display()
         ));
     }
-    let module_name = module
+    // The package ships the module under the name the documentation and the Volucer configuration
+    // examples use — `volucer_php.so` on Unix, `volucer_php.dll` on Windows. Cargo prefixes a Linux
+    // cdylib with `lib`, and `libvolucer_php.so` is what the build directory holds; the manifest
+    // names the file that was actually copied, so both spellings work, but the documented one is
+    // what an operator types in a `module =` line.
+    let built_module = module
         .file_name()
         .ok_or_else(|| format!("{} has no file name", module.display()))?;
-    copy(&module, &out.join(module_name))?;
-    shipped.push(module_name.to_string_lossy().into_owned());
+    let module_name = if cfg!(windows) {
+        built_module.to_string_lossy().into_owned()
+    } else if cfg!(target_os = "macos") {
+        "volucer_php.dylib".to_string()
+    } else {
+        "volucer_php.so".to_string()
+    };
+    copy(&module, &out.join(&module_name))?;
+    shipped.push(module_name.clone());
 
     if let Some(target) = engine_link {
         let link = out.join(if cfg!(windows) {
@@ -266,14 +278,14 @@ zend_module_api = {zend_api}
 capabilities = [{capabilities}]
 "#,
         runtime = sdk.header_version,
-        module = module_name.to_string_lossy(),
+        module = module_name.as_str(),
     );
     let manifest_path = out.join("plugin.toml");
     std::fs::write(&manifest_path, manifest)
         .map_err(|err| format!("{}: {err}", manifest_path.display()))?;
 
     println!("packaged {}:", out.display());
-    println!("  module      {}", module_name.to_string_lossy());
+    println!("  module      {module_name}");
     println!("  threading   {threading}");
     println!("  runtime     {}", sdk.header_version);
     println!("  module API  {zend_api}");
@@ -396,11 +408,17 @@ fn deplister(engine: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
 fn target_triple() -> String {
     // `env!("TARGET")` is not available to a `cdylib`'s example; the build script's own target is
     // the same machine, so `cfg!` plus the architecture is enough for a package built here.
+    //
+    // The Linux arm is spelled with the environment rather than `env::consts::OS`: that is `"linux"`
+    // on either libc, and `format!("{arch}-unknown-linux-{os}")` produced the invalid triple
+    // `x86_64-unknown-linux-linux` in every Linux package. The GNU triple is what a distro build
+    // (and the SDK `build-php-sdk.sh` produces) actually is.
     let arch = std::env::consts::ARCH;
     let os = std::env::consts::OS;
     match os {
         "windows" => format!("{arch}-pc-windows-msvc"),
         "macos" => format!("{arch}-apple-darwin"),
-        other => format!("{arch}-unknown-linux-{other}"),
+        _ if cfg!(target_env = "musl") => format!("{arch}-unknown-linux-musl"),
+        _ => format!("{arch}-unknown-linux-gnu"),
     }
 }

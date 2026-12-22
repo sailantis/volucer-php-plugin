@@ -234,13 +234,24 @@ fn link_engine(sdk: &Sdk) {
 /// and this crate's tests and examples link it as a dylib. Without an rpath they fail to start with
 /// `dyld: Library not loaded` — the macOS form of the `LD_LIBRARY_PATH` failure recorded for Linux.
 fn link_macos_shared(lib_dir: &std::path::Path) {
+    // `@loader_path` first, the SDK second: a packaged host ships beside its engine and must find
+    // that one, while a build tree still finds the SDK's copy.
+    println!("cargo::rustc-link-arg=-Wl,-rpath,@loader_path");
     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }
 
 /// The same run-time search path for an ELF build, which needs it for the opposite reason: the CI
 /// job sets `LD_LIBRARY_PATH` because there is no rpath, and a test binary that cannot find
 /// `libphp.so` exits 127 with a message that reads like a missing test.
+///
+/// **`$ORIGIN` first, the SDK second.** A packaged `volucer-php-host` ships `libphp.so` in its own
+/// directory, and the rpath baked in at build time names the *build machine's* SDK path, which does
+/// not exist there — measured: the host in a package built from `/home/.../php-sdk-.../lib` had only
+/// that path in RUNPATH and would fail with `libphp.so: cannot open shared object file` on any other
+/// machine. `$ORIGIN` is what the module's build script uses for the same reason; the SDK path stays
+/// so a build tree runs without `LD_LIBRARY_PATH`.
 fn link_linux_shared(lib_dir: &std::path::Path) {
+    println!("cargo::rustc-link-arg=-Wl,-rpath,$ORIGIN");
     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }
 
