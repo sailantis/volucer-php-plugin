@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.14"]
+        php: ["8.5.14", "8.3.38"]
     steps:
       - uses: actions/checkout@v7
 
@@ -67,7 +67,16 @@ jobs:
           root="${PHP_SDK_DIR:-$HOME/php-sdk}"
           sdk="$root/${{ matrix.php }}"
 
-          if [ -f "$sdk/lib/libphp.so" ] && [ -f "$sdk/include/main/php_config.h" ]; then
+          # A cached 8.3/8.4 SDK built before `build-php-sdk.sh` copied `opcache.so` beside the
+          # engine would make the job serve with no accelerator — a silent failure, so a cache
+          # without the file is rejected. 8.5 has OPcache builtin and no such file.
+          major_minor="${{ matrix.php }}"; major_minor="${major_minor%.*}"
+          cached_opcache_ok=1
+          case "$major_minor" in
+            8.3|8.4) [ -f "$sdk/lib/opcache.so" ] || cached_opcache_ok=0 ;;
+          esac
+
+          if [ "$cached_opcache_ok" = 1 ] && [ -f "$sdk/lib/libphp.so" ] && [ -f "$sdk/include/main/php_config.h" ]; then
             echo "using the SDK already at $sdk"
           else
             src_root="${PHP_SRC_ROOT:-$HOME/php-src}"
@@ -175,7 +184,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.14"]
+        php: ["8.5.14", "8.3.38"]
     steps:
       - uses: actions/checkout@v7
 
@@ -190,7 +199,7 @@ jobs:
         # release dropped into another release's folder compiles, links and behaves incorrectly.
         run: |
           $sdk = Join-Path $env:RUNNER_TEMP "php-sdk\${{ matrix.php }}"
-          ./scripts/build-php-sdk.ps1 -Dest $sdk
+          ./scripts/build-php-sdk.ps1 -Dest $sdk -Version "${{ matrix.php }}"
 
           # Assert the facts the rest of the job depends on rather than trusting the script's exit
           # code: this is the same check that would have caught a mismatched pairing.
@@ -212,6 +221,40 @@ jobs:
           # load fails with a bare `LoadLibraryExW failed` that names no missing file. Measured:
           # without this, `direct_load` reports exactly that.
           "$sdk" >> $env:GITHUB_PATH
+
+      - name: Assert the runner has an MSVC toolset the engine will accept
+        # `php_win32_image_compatible` refuses an extension linked with a *newer* toolset than the
+        # core (`14.29` for PHP 8.3, `14.44` for 8.5). The fixture extensions are compiled with the
+        # newest installed toolset at or below the core's, so a runner without one would build a
+        # fixture with the default (newer) toolset and fail at load time with a message that reads
+        # as a PHP incompatibility. Checking here names the real cause.
+        shell: pwsh
+        run: |
+          $config = Join-Path $env:PHP_SDK_PATH "include\main\config.w32.h"
+          $major = 0; $minor = 0
+          Select-String -Path $config -Pattern '#define PHP_LINKER_MAJOR (\d+)' | ForEach-Object { $major = [int]$_.Matches[0].Groups[1].Value }
+          Select-String -Path $config -Pattern '#define PHP_LINKER_MINOR (\d+)' | ForEach-Object { $minor = [int]$_.Matches[0].Groups[1].Value }
+          $roots = @(
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
+            "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC"
+          )
+          $candidates = @()
+          foreach ($root in $roots) {
+            if (-not (Test-Path $root)) { continue }
+            Get-ChildItem $root -Directory | ForEach-Object {
+              $parts = $_.Name.Split('.')
+              if ($parts.Count -ge 2 -and [int]$parts[0] -eq $major -and [int]$parts[1] -le $minor) {
+                if (Test-Path (Join-Path $_.FullName "bin\Hostx64\x64")) { $candidates += $_.Name }
+              }
+            }
+          }
+          Write-Host "core toolset: $major.$minor; acceptable installed: $($candidates -join ', ')"
+          if ($candidates.Count -eq 0) {
+            throw "no MSVC $major.* toolset at or below $major.$minor is installed; the fixture extensions cannot be built compatible with this engine"
+          }
 
       - name: Build, with the engine linked
         # `--lib` explicitly and first: the module's cdylib is what the abi/conformance/worker/stop
@@ -296,7 +339,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.14"]
+        php: ["8.5.14", "8.3.38"]
     steps:
       - uses: actions/checkout@v7
 
@@ -307,7 +350,7 @@ jobs:
         shell: pwsh
         run: |
           $sdk = Join-Path $env:RUNNER_TEMP "php-sdk\nts\${{ matrix.php }}"
-          ./scripts/build-php-sdk.ps1 -Dest $sdk -Nts
+          ./scripts/build-php-sdk.ps1 -Dest $sdk -Version "${{ matrix.php }}" -Nts
 
           # Assert what the rest of the job depends on, and assert it *is* NTS: a job that silently
           # assembled the thread-safe pair would pass while testing nothing it was created for.
@@ -387,7 +430,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.5.14"]
+        php: ["8.5.14", "8.3.38"]
     steps:
       - uses: actions/checkout@v7
 

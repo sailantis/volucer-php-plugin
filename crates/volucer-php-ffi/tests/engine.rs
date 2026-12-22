@@ -881,3 +881,58 @@ fn the_engine_reports_its_identity() {
         Engine::module_api()
     );
 }
+
+/// The SAPI name and the OPcache state a host gets with no ini of its own.
+///
+/// **The name is `fastcgi`, and that is a requirement rather than a label.** OPcache on PHP 8.3
+/// and 8.4 has an allowlist of SAPI names (`accel_find_sapi()` in `ext/opcache/ZendAccelerator.c`)
+/// and compares `sapi_module.name` with `strcmp`; a name outside it leaves OPcache loaded but
+/// never started -- `opcache_get_status()` false and every request recompiling its script.
+/// Measured: with `volucer` the engine reported "Opcode Caching is only supported in Apache, FPM,
+/// FastCGI, ...", with `fastcgi` the accelerator starts.
+///
+/// **The accelerator has to come from the shim, not from the host.** On 8.3/8.4 OPcache is built
+/// as a shared extension (`ext/opcache/config.m4`), so `opcache_get_status()` does not exist
+/// unless something loaded `opcache.so`; this asserts that starting an engine with no ini at all
+/// still has it. On 8.5 OPcache is builtin, so the function exists regardless -- and the shim must
+/// not add a `zend_extension` line for it, or PHP prints a "Cannot load" warning into the log.
+#[test]
+fn the_engine_is_a_fastcgi_sapi_with_opcache_available_without_any_host_ini() {
+    let Some(response) = run(
+        "sapi-and-opcache",
+        r#"<?php
+$status = function_exists('opcache_get_status') ? opcache_get_status(false) : null;
+echo json_encode([
+    'sapi' => PHP_SAPI,
+    'name' => php_sapi_name(),
+    'opcache' => is_array($status) && ($status['opcache_enabled'] ?? false),
+    'enable_cli' => ini_get('opcache.enable_cli'),
+]);
+"#,
+    ) else {
+        return;
+    };
+
+    assert_eq!(response.outcome, Outcome::Ok, "{}", response.log);
+    let body = String::from_utf8_lossy(&response.body);
+    let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        value["sapi"], "fastcgi",
+        "PHP_SAPI must be a name OPcache's SAPI allowlist accepts: {body}"
+    );
+    assert_eq!(value["name"], "fastcgi", "php_sapi_name: {body}");
+    assert_eq!(
+        value["opcache"], true,
+        "the engine must have a started OPcache with no host ini: {body}; php log: {}",
+        response.log
+    );
+    assert_eq!(
+        value["enable_cli"], "1",
+        "the shim seeds opcache.enable_cli: {body}"
+    );
+    assert!(
+        !response.log.contains("Cannot load"),
+        "the shim must not load OPcache twice: {}",
+        response.log
+    );
+}

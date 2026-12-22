@@ -72,14 +72,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-# The version the tests were validated against. Kept as a separate constant so a caller passing
-# -Version can be told it is running something else.
-$PinnedVersion = '8.5.14'
+# The versions and the windows.php.net toolset tag each one is published under. The tag is part of
+# the artifact name rather than a choice, and it differs by branch: PHP 8.5 is built with Visual
+# Studio 17 (`vs17`, MSVC 14.44) while 8.3 is built with Visual Studio 16 (`vs16`, MSVC 14.29).
+# It cannot be inferred from the version alone -- `8.3` is `vs16` and `8.4` is `vs17` -- so it is a
+# table. A version not in the table is refused rather than guessed: downloading the wrong toolset's
+# zip produces an SDK whose engine cannot load any extension built against the other.
+$Supported = @{
+    '8.3.38' = 'vs16'
+    '8.5.14' = 'vs17'
+}
 
 $BaseUrl = 'https://downloads.php.net/~windows/releases'
-# MSVC toolset tag used by windows.php.net for PHP 8.5 (Visual Studio 17 / v143). It is part of the
-# artifact name, not a choice: there is no other toolset for 8.5.
-$Toolset = 'vs17'
 $Arch = 'x64'
 
 function Get-RemoteJson([string] $Uri) {
@@ -123,10 +127,12 @@ function Test-ZtsHeaders {
     return $true
 }
 
-if ($Version -ne $PinnedVersion) {
-    throw ("this script assembles the pinned PHP $PinnedVersion, not $Version. A different version " +
-        "needs its own pin, because the tests assert behaviour against a specific engine.")
+if (-not $Supported.ContainsKey($Version)) {
+    throw ("this script assembles one of the pinned PHP versions ($($Supported.Keys -join ', ')), " +
+        "not $Version. A different version needs its own pin and toolset tag, because the tests " +
+        "assert behaviour against a specific engine.")
 }
+$Toolset = $Supported[$Version]
 
 $manifest = Get-RemoteJson "$BaseUrl/releases.json"
 $minor = ($Version -split '\.')[0..1] -join '.'

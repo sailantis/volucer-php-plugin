@@ -819,13 +819,20 @@ SDK to build against (OBS build VMs have no network), this is the distribution c
 
 - The tag is the Volucer release the plugin pins (`v0.10.0-rc.3`): a preflight step refuses a tag
   that is not the `volucer-module` `tag =` in `Cargo.toml`, so the two names cannot drift.
-- Matrix: PHP `8.5.14` (both SDKs are built from source in the job — `ubuntu-latest`,
-  `ubuntu-24.04-arm` and `windows-2022`), flavours `zts` and `nts`.
-- Each package is a directory `php-8.5.14-<flavour>/` assembled by `examples/package`: `plugin.toml`,
-  `volucer_php.so`/`.dll`, `libphp.so`/`php8ts.dll`, and for `nts` the `volucer-php-host` executable,
-  with `SUMS` over all of it. Archives are named
-  `volucer-php-<php>-<flavour>-<target>.tar.gz` (Linux) or `.zip` (Windows), with a `.sha256` beside
-  each.
+- Matrix: PHP `8.5.14` and `8.3.38`, flavours `zts` and `nts`, on `ubuntu-latest`,
+  `ubuntu-24.04-arm`, `windows-2022`, `macos-26` (Intel) and `macos-26-arm64`.
+  - On Linux and macOS the SDK is built from source in the job (`scripts/build-php-sdk.sh`);
+    macOS uses Homebrew as the package provider (`/opt/homebrew` or `/usr/local`) and MacPorts
+    (`/opt/local`) when that is what the host has.
+  - On Windows both zips are downloaded by `scripts/build-php-sdk.ps1`, which knows the toolset
+    tag each branch is published under: `vs17` for 8.5, `vs16` for 8.3.
+- Each package is a directory `php-<version>-<flavour>/` assembled by `examples/package`:
+  `plugin.toml`, `volucer_php.so`/`.dll`/`.dylib`, the engine beside it (`libphp.so`, `libphp.dylib`
+  or `php8ts.dll`/`php8.dll`), `opcache.so`/`php_opcache.dll` for the PHP versions that build
+  OPcache as a shared extension (8.3 and 8.4 — 8.5 has it builtin and ships nothing), and for `nts`
+  the `volucer-php-host` executable, with `SUMS` over all of it. Archives are named
+  `volucer-php-<php>-<flavour>-<target>.tar.gz` (Linux and macOS) or `.zip` (Windows), with a
+  `.sha256` beside each.
 - The release is created as a draft, then a `verify` job downloads the published assets, checks the
   checksums, unpacks every archive into its own directory, runs
   `volucer-plugin install verify` on each package, and checks the manifest fields and the NTS host's
@@ -846,14 +853,48 @@ Two Windows details the job has to get right, both measured:
 
 Two limits are worth stating rather than discovering:
 
-- **One PHP version per platform.** Both matrices build `8.5.14`. Side-by-side versions are the point
-  of the packaging phase, which is what will widen it.
-- **CI runs Linux and Windows; macOS is measured but not scheduled.** macOS has no scheduled engine
-  run, because the only Mac available is a developer machine rather than a runner. It is no longer
-  untested, though: the engine is built, linked and serving requests on macOS 12.7.6 (Intel), and
-  doing so found three defects that a Linux-only suite could not have. See
-  [experiments/macos/MACOS.md](experiments/macos/MACOS.md) and the "macOS" section below. The
-  ordinary `CI` job still tests the crate there with no engine linked.
+- **Two PHP versions, not every version.** The release carries `8.5.14` and `8.3.38`. A newer patch of
+  a branch is a matrix edit; a new branch needs a pin in `scripts/build-php-sdk.ps1` (which maps
+  version to the windows.php.net toolset tag) and is otherwise the same.
+- **CI runs Linux and Windows; macOS is built by the release workflow but has no engine CI job.**
+  The `php-engine` suites still run only on Linux and Windows, because the only Mac available is a
+  developer machine rather than a runner. It is no longer untested, though: the engine is built,
+  linked and serving requests on macOS 12.7.6 (Intel), and doing so found three defects that a
+  Linux-only suite could not have. See [experiments/macos/MACOS.md](experiments/macos/MACOS.md) and
+  the "macOS" section below. The ordinary `CI` job still tests the crate there with no engine linked.
+
+### PHP 8.3 and 8.4: three differences that bite
+
+Adding 8.3 to the matrix exposed three places where PHP's older branches differ, and each is a
+silent failure rather than an error:
+
+- **OPcache is a shared extension, and only OPcache's allowlist can start it.** `ext/opcache/config.m4`
+  sets `ext_shared=yes` unconditionally on 8.3 and 8.4, so an embed engine built with
+  `--enable-opcache` contains no accelerator at all; and `accel_find_sapi()`
+  (`ext/opcache/ZendAccelerator.c`) compares `sapi_module.name` with `strcmp` against a fixed list
+  (`apache`, `fastcgi`, `cli-server`, `cgi-fcgi`, `fpm-fcgi`, `apache2handler`, `litespeed`, `uwsgi`,
+  `fuzzer`, `frankenphp`, `ngx-php`, plus `cli`/`phpdbg` with `opcache.enable_cli=1`). A name outside
+  it leaves OPcache loaded but never started — `opcache_get_status()` false and every script
+  recompiled per request, with a startup warning as the only clue. PHP 8.5 dropped the allowlist and
+  makes OPcache builtin. So: the shim's SAPI is named **`fastcgi`** (its pretty name stays "Volucer
+  PHP Runtime"), and for PHP < 8.5 the shim adds a `zend_extension=<absolute path>` line to the ini it
+  composes — the path found through `dladdr` on `php_module_startup` (the engine's own directory, so
+  the packaged layout and the build tree both resolve), or the SDK's `lib/` as a build-time fallback
+  for a statically linked engine. `build-php-sdk.sh` copies `opcache.so` beside the engine and
+  `examples/package` ships it; 8.5 has no such file and the shim adds no line for it (PHP 8.5 warns
+  about a `zend_extension` pointing at a builtin OPcache). `the_engine_is_a_fastcgi_sapi_with_opcache_available_without_any_host_ini`
+  in `crates/volucer-php-ffi/tests/engine.rs` pins all of this.
+- **`sapi_module_struct` gained `pre_request_init` in 8.5.** On 8.3 and 8.4 headers it does not exist,
+  and MSVC rejects one initialiser too many with `C2078` (GCC only warns, which is why the Linux
+  build never showed it). The field is `#if PHP_VERSION_ID >= 80500`.
+- **Windows extensions must be linked with a toolset no newer than the core's.** `php_win32_image_compatible`
+  (`win32/winutil.c`) refuses a module whose PE header says 14.44 when the core is 14.29, and PHP 8.3
+  is built with `vs16` (14.29) while 8.5 is `vs17` (14.44). The test extensions in
+  `volucer-php-module` choose their toolset by reading the engine DLL's linker version
+  (`matching_msvc_toolset`), which needs a `VC\Tools\MSVC\14.29.*` directory on the runner — the
+  hosted `windows-2022` image's `VC.Tools.142.x86.x64` component provides it. The loadable module
+  itself (`volucer_php.dll`) is not subject to that check: it is loaded by Volucer with
+  `LoadLibraryExW`, not by PHP's extension loader, so it does not have to share the core's toolset.
 
 All three platforms have been run by hand against a real engine with `VOLUCER_REQUIRE_PHP=1`, so
 nothing skipped. All three are **128 passed, 0 failed**, and `direct_load` passes on all three.
@@ -1029,8 +1070,10 @@ That alone put this module ahead of the hop it removes. **But the defaults are n
 should be run at**, and both settings that matter are off out of the box:
 
 **OPcache.** It is compiled into the SDK we build — `accel_activate` is present in `libphp.so` — but
-nothing enables it, so every request recompiled and re-executed its script from source. The profile
-made it obvious:
+nothing enables it, so every request recompiled and re-executed its script from source. On 8.5,
+where OPcache is builtin, enabling it is a matter of configuration; on 8.3 and 8.4 it is a *shared
+extension*, so there is also a `zend_extension` line to load (the shim arranges that — see "PHP 8.3
+and 8.4" above). The profile made it obvious:
 
 | | rps @c=128 | `execute_ex` in the profile |
 |---|---:|---|
@@ -1479,10 +1522,12 @@ What it is worth, and what it is not:
 Five things a reader would otherwise have to rediscover, each of which is a failure that looks like
 something else:
 
-- **`opcache.enable_cli=1` is not optional here.** PHP ships it `0`, and an embed SAPI counts as `cli`
-  for that purpose. Without it the engine serves requests with OPcache enabled and *nothing cached*, so
-  every forked child compiles every script — the mode's whole benefit gone, with no error to notice. The
-  shim seeds it, and `the_engine_serves_with_opcache_enabled_and_caches_the_script_it_ran` pins it.
+- **`opcache.enable_cli=1` is not optional here.** PHP ships it `0`, and an embed SAPI with a CLI-family
+  name counts as `cli` for that purpose. Without it the engine serves requests with OPcache enabled and
+  *nothing cached*, so every forked child compiles every script — the mode's whole benefit gone, with no
+  error to notice. The shim seeds it, and `the_engine_serves_with_opcache_enabled_and_caches_the_script_it_ran`
+  pins it. (The SAPI is named `fastcgi`, which OPcache's allowlist accepts directly on 8.3/8.4; the seed
+  is what a `cli` or `phpdbg` name would need, and it is harmless under any other name.)
 - **`opcache.file_update_protection` makes a freshly written file uncacheable** for two seconds. A test
   that writes a `.php` file and immediately runs it therefore observes an enabled OPcache that caches
   nothing, which is a measurement artefact rather than a bug. The suite backdates its fixtures.

@@ -87,34 +87,78 @@ echo "==> mode    $MODE"
 echo "==> jobs    $JOBS"
 
 echo "==> checking build dependencies"
+OPENSSL_PREFIX=
 if [ "$(uname -s)" = "Darwin" ]; then
     # macOS has no `dpkg` and does not ship oniguruma, openssl headers, or a `.pc` file for
     # sqlite3 — so the check is for the *files configure will look for*, not for package names.
-    # MacPorts is the assumed provider (this host has no Homebrew); `/opt/local` is not on a
-    # non-login PATH, which is why it is prepended here rather than assumed.
     #
-    # **This line is load-bearing.** `ssh` runs a non-login shell, so a machine with MacPorts
+    # **Two providers, because the two macOS machines in use disagree.** MacPorts lives at
+    # `/opt/local` and is what the older Intel host has; Homebrew lives at `/opt/homebrew` (arm64)
+    # or `/usr/local` (x64) and is what GitHub's `macos-26` / `macos-15-intel` runners ship. Earlier
+    # this script assumed MacPorts and failed on a runner that had only Homebrew — the opposite
+    # failure would be just as easy, so the provider is detected rather than assumed.
+    #
+    # **The PATH line is load-bearing.** `ssh` runs a non-login shell, so a machine with MacPorts
     # installed reports `command -v port` as nothing. Measured: without it this script says
     # "missing pkg-config (install the Command Line Tools)" on a host that has pkg-config.
     PATH="/opt/local/bin:/opt/local/sbin:$PATH"
     export PATH
+    BREW_PREFIX=
+    if command -v brew >/dev/null 2>&1; then
+        BREW_PREFIX=$(brew --prefix)
+    elif [ -x /opt/homebrew/bin/brew ]; then
+        BREW_PREFIX=/opt/homebrew
+    elif [ -x /usr/local/bin/brew ]; then
+        BREW_PREFIX=/usr/local
+    fi
     missing=()
-    for f in /opt/local/include/oniguruma.h \
-             /opt/local/lib/libonig.dylib \
-             /opt/local/libexec/openssl3/include/openssl/ssl.h \
-             /opt/local/lib/pkgconfig/sqlite3.pc \
-             /opt/local/libexec/openssl3/lib/pkgconfig/openssl.pc \
-             /opt/local/bin/pkg-config; do
-        [ -e "$f" ] || missing+=("$f")
-    done
-    command -v xml2-config >/dev/null || missing+=("libxml2 (xml2-config)")
-    if [ ${#missing[@]} -gt 0 ]; then
-        printf 'missing: %s\n' "${missing[@]}"
-        echo "install with: sudo /opt/local/bin/port install pkgconfig oniguruma6 openssl3 sqlite3"
+    if [ -x /opt/local/bin/port ]; then
+        PROVIDER=macports
+        for f in /opt/local/include/oniguruma.h \
+                 /opt/local/lib/libonig.dylib \
+                 /opt/local/libexec/openssl3/include/openssl/ssl.h \
+                 /opt/local/lib/pkgconfig/sqlite3.pc \
+                 /opt/local/libexec/openssl3/lib/pkgconfig/openssl.pc \
+                 /opt/local/bin/pkg-config; do
+            [ -e "$f" ] || missing+=("$f")
+        done
+        [ ${#missing[@]} -eq 0 ] || command -v xml2-config >/dev/null || missing+=("libxml2 (xml2-config)")
+        if [ ${#missing[@]} -gt 0 ]; then
+            printf 'missing: %s\n' "${missing[@]}"
+            echo "install with: sudo /opt/local/bin/port install pkgconfig oniguruma6 openssl3 sqlite3"
+            exit 1
+        fi
+        # macOS ships no `.pc` files of its own, and `openssl3` keeps its under `libexec`.
+        export PKG_CONFIG_PATH="/opt/local/libexec/openssl3/lib/pkgconfig:/opt/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        OPENSSL_PREFIX="=/opt/local/libexec/openssl3"
+    elif [ -n "$BREW_PREFIX" ]; then
+        PROVIDER=homebrew
+        # Homebrew puts every keg-only formula's `.pc` under `opt/<formula>/lib/pkgconfig` because
+        # the unversioned `lib/` is not on the global search path; oniguruma is not keg-only and
+        # lands in `lib/pkgconfig`. `pkgconf` is the formula's name for pkg-config, and its
+        # `pkg-config` symlink is in the same prefix.
+        PATH="$BREW_PREFIX/bin:$BREW_PREFIX/opt/pkgconf/bin:$PATH"
+        export PATH
+        for f in "$BREW_PREFIX/include/oniguruma.h" \
+                 "$BREW_PREFIX/lib/pkgconfig/oniguruma.pc" \
+                 "$BREW_PREFIX/opt/openssl@3/include/openssl/ssl.h" \
+                 "$BREW_PREFIX/opt/openssl@3/lib/pkgconfig/openssl.pc" \
+                 "$BREW_PREFIX/opt/sqlite/lib/pkgconfig/sqlite3.pc" \
+                 "$BREW_PREFIX/opt/zlib/lib/pkgconfig/zlib.pc"; do
+            [ -e "$f" ] || missing+=("$f")
+        done
+        if [ ${#missing[@]} -gt 0 ]; then
+            printf 'missing: %s\n' "${missing[@]}"
+            echo "install with: brew install oniguruma openssl@3 sqlite zlib pkgconf"
+            exit 1
+        fi
+        export PKG_CONFIG_PATH="$BREW_PREFIX/opt/openssl@3/lib/pkgconfig:$BREW_PREFIX/opt/sqlite/lib/pkgconfig:$BREW_PREFIX/opt/zlib/lib/pkgconfig:$BREW_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        OPENSSL_PREFIX="=$BREW_PREFIX/opt/openssl@3"
+    else
+        echo "no macOS package provider found: install Homebrew (https://brew.sh) or MacPorts"
         exit 1
     fi
-    # macOS ships no `.pc` files of its own, and `openssl3` keeps its under `libexec`.
-    export PKG_CONFIG_PATH="/opt/local/libexec/openssl3/lib/pkgconfig:/opt/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    echo "    provider: $PROVIDER (${BREW_PREFIX:-/opt/local})"
     for cmd in cc make pkg-config; do
         command -v "$cmd" >/dev/null || { echo "missing $cmd (install the Command Line Tools)"; exit 1; }
     done
@@ -140,13 +184,6 @@ fi
 # needs to serve a request is enabled explicitly.
 cd "$SRC"
 echo "==> configuring ($THREADING, $MODE embed)"
-# The OpenSSL prefix is platform-specific: Debian installs headers and `.pc` files under one
-# prefix, while MacPorts 3.x keeps openssl3's in `libexec/openssl3`. Passing the right one is
-# what lets `--with-openssl` find its headers without a global CFLAGS.
-OPENSSL_PREFIX=
-if [ "$(uname -s)" = "Darwin" ]; then
-    OPENSSL_PREFIX="=/opt/local/libexec/openssl3"
-fi
 # `--enable-zts` and `--disable-zts` are not two settings of one binary: they change the ABI every
 # extension is compiled against. Saying it explicitly, rather than relying on the configure
 # default, is what makes the pair nameable and the result assertable below.
@@ -201,6 +238,26 @@ make install INSTALL_ROOT="$DEST.stage" > "$DEST.install.log" 2>&1 \
     || { echo "install failed:"; tail -20 "$DEST.install.log"; exit 1; }
 cp -r "$DEST.stage/usr/local/include/php/." "$DEST/include/"
 cp "$DEST.stage/usr/local/lib/libphp."* "$DEST/lib/" 2>/dev/null || true
+# **OPcache is a shared extension on PHP 8.3 and 8.4** (`ext/opcache/config.m4` sets
+# `ext_shared=yes` unconditionally), so the engine does not contain it and it has to ship beside
+# the engine for the shim to load with `zend_extension=`. PHP 8.5 makes it builtin and produces no
+# `opcache.so` at all, so its absence there is correct rather than a failure; the glob keeps this
+# working for both. Looked for in `modules/` first because that is where `make` puts it before
+# `make install`, and in the staged extension directory second because a build that skips the
+# modules directory still installs it there.
+OPCACHE_SRC=
+for candidate in "$SRC/modules/opcache."* "$DEST.stage"/usr/local/lib/php/extensions/*/opcache.*; do
+    # An unmatched glob stays literal, so `[ -f ]` is what decides — a `ls` in a pipe would return
+    # 2 under `set -o pipefail` on a tree with no `modules/` directory (PHP 8.5) and abort the
+    # script at the assignment.
+    if [ -f "$candidate" ]; then
+        OPCACHE_SRC=$candidate
+        break
+    fi
+done
+if [ -n "$OPCACHE_SRC" ]; then
+    cp "$OPCACHE_SRC" "$DEST/lib/"
+fi
 rm -rf "$DEST.stage"
 
 # `make install` does not install extension headers, and volucer_php.c needs
@@ -223,6 +280,24 @@ ENGINE=$(ls "$DEST/lib/libphp."* 2>/dev/null | head -1)
 if [ -z "$ENGINE" ]; then
     echo "no engine in $DEST/lib"
     exit 1
+fi
+
+# OPcache is external on 8.3/8.4 and builtin on 8.5. Assert which of the two this SDK is, rather
+# than letting a missing shared extension through: without it the shim loads no accelerator and
+# every request recompiles its script, which is a performance failure nobody sees as an error.
+php_version=$(sed -n 's/^#define PHP_VERSION "\(.*\)".*/\1/p' "$DEST/include/main/php_version.h" | head -1)
+php_major=${php_version%%.*}
+php_rest=${php_version#*.}
+php_minor=${php_rest%%.*}
+if [ "$php_major" -eq 8 ] && [ "$php_minor" -lt 5 ]; then
+    if [ ! -f "$DEST/lib/opcache.so" ]; then
+        echo "PHP $php_version builds OPcache as a shared extension, and $DEST/lib/opcache.so is missing"
+        echo "  (looked in $SRC/modules/opcache.so and the staged extensions directory)"
+        exit 1
+    fi
+    echo "    opcache: $DEST/lib/opcache.so (shared, as PHP $php_version requires)"
+else
+    echo "    opcache: builtin in PHP $php_version"
 fi
 
 # **Match against captured output, never `nm ... | grep -q`.**

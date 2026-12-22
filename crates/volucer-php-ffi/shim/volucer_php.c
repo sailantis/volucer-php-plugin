@@ -34,6 +34,14 @@ static char *vphp_strtok_r(char *str, const char *delim, char **saveptr) {
 #define strtok_r vphp_strtok_r
 #endif
 
+#if !defined(_WIN32)
+/* `dladdr` locates the engine's own directory so `opcache.so` beside it can be loaded, and
+ * `access` tests the candidate. Both are POSIX; Windows uses `GetModuleHandle`/`GetFileAttributes`,
+ * declared through <windows.h> below. */
+#  include <dlfcn.h>
+#  include <unistd.h>
+#endif
+
 #include "sapi/embed/php_embed.h"
 #include "main/php.h"
 #include "main/SAPI.h"
@@ -867,6 +875,157 @@ static const char *const VPHP_INI_DEFAULTS =
  * because `engine_start_locked` is above it in the file. */
 static void snapshot_missing_extensions(void);
 
+/* ------------------------------------------------------------ OPcache before 8.5
+ *
+ * **PHP 8.3 and 8.4 build OPcache as a shared extension** (`ext/opcache/config.m4` sets
+ * `ext_shared=yes` unconditionally: "Always build as shared extension"), so an embed engine built
+ * with `--enable-opcache` does not contain it -- the engine has no accelerator until
+ * `zend_extension=opcache` is loaded before `php_module_startup()`, and loading it is the only
+ * thing that makes it exist. 8.5 makes it builtin and always loaded (`UPGRADING`: "the build does
+ * not produce opcache.so or php_opcache.dll anymore"), and warns about a `zend_extension` line for
+ * it -- so this is done only when the file is actually beside the engine.
+ *
+ * The engine's directory is found through `dladdr` on `php_module_startup`, which lives in
+ * `libphp.so`/`php8ts.dll` rather than in the host binary or the module: the packaged layout puts
+ * the engine, the module and the host in one directory, while a build tree keeps the engine in
+ * the SDK's `lib/` and the executable in `target/release`, and only the engine's own location
+ * finds `opcache.so` in both. On Windows `php_opcache.dll` is in the runtime zip's `ext/`
+ * subdirectory, which the SDK keeps as `<sdk>/ext/`, so both are probed.
+ *
+ * **A statically linked engine has no `libphp` file to locate**, so the second directory is the
+ * SDK's `lib/` as a build-time path (`VPHP_SDK_LIB_DIR`, emitted by build.rs). That is what makes
+ * the static Linux host -- `--serve` on 8.3 -- load OPcache from its SDK during the test run;
+ * a packaged static host does not exist, since a module cannot link a static engine.
+ *
+ * Returns the absolute path in `out`, or 0 when there is nothing to load (PHP >= 8.5, or no
+ * shared OPcache beside the engine). */
+static int find_opcache_extension(char *out, size_t out_len) {
+#if PHP_VERSION_ID >= 80500
+    (void)out;
+    (void)out_len;
+    return 0;
+#else
+    char dirs[2][4096];
+    int dir_count = 0;
+#if defined(_WIN32)
+    {
+        HMODULE engine = GetModuleHandleA("php8ts.dll");
+        if (!engine) {
+            engine = GetModuleHandleA("php8.dll");
+        }
+        if (!engine) {
+            engine = GetModuleHandleA("php8embed.dll");
+        }
+        if (engine) {
+            char dir[4096];
+            DWORD n = GetModuleFileNameA(engine, dir, (DWORD)sizeof(dir));
+            if (n == 0 || n >= sizeof(dir)) {
+                dir[0] = '\0';
+            }
+            /* The engine's own directory, not the file. */
+            char *slash = strrchr(dir, '\\');
+            if (!slash) {
+                slash = strrchr(dir, '/');
+            }
+            if (slash) {
+                *slash = '\0';
+            } else {
+                dir[0] = '\0';
+            }
+            if (dir[0] != '\0') {
+                strcpy(dirs[dir_count++], dir);
+            }
+        }
+    }
+#else
+    {
+        Dl_info info;
+        /* `php_module_startup` is in the engine whether it is a shared object or linked
+         * statically, and in the shared case `dladdr` reports libphp's path. */
+        if (dladdr((void *)&php_module_startup, &info) != 0 && info.dli_fname) {
+            const char *slash = strrchr(info.dli_fname, '/');
+            size_t dir_len = slash ? (size_t)(slash - info.dli_fname) : 0;
+            if (dir_len > 0 && dir_len < sizeof(dirs[0])) {
+                memcpy(dirs[dir_count], info.dli_fname, dir_len);
+                dirs[dir_count][dir_len] = '\0';
+                dir_count++;
+            }
+        }
+    }
+#endif
+#ifdef VPHP_SDK_LIB_DIR
+    if (dir_count < 2) {
+        snprintf(dirs[dir_count], sizeof(dirs[dir_count]), "%s", VPHP_SDK_LIB_DIR);
+        dir_count++;
+    }
+#endif
+    if (dir_count == 0) {
+        return 0;
+    }
+    /* On Windows the runtime zip keeps shared extensions in `ext/` beside the engine; on Unix
+     * `make install` puts `opcache.so` in an ABI-keyed directory, which `build-php-sdk.sh` then
+     * copies into `lib/` beside the engine because that is where the engine's own directory is. */
+#if defined(_WIN32)
+    const char *candidates[] = {"ext/php_opcache.dll", "php_opcache.dll", NULL};
+#else
+    const char *candidates[] = {"opcache.so", NULL};
+#endif
+    char path[4096];
+    for (int d = 0; d < dir_count; d++) {
+        for (const char **c = candidates; *c; c++) {
+            int n = snprintf(path, sizeof(path), "%s/%s", dirs[d], *c);
+            if (n <= 0 || (size_t)n >= sizeof(path)) {
+                continue;
+            }
+#if defined(_WIN32)
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+#else
+            if (access(path, R_OK) == 0) {
+#endif
+                if (strlen(path) + 1 > out_len) {
+                    return 0;
+                }
+                strcpy(out, path);
+                return 1;
+            }
+        }
+    }
+    return 0;
+#endif
+}
+
+/* Whether the host's own lines already load OPcache through `zend_extension`, in which case the
+ * shim must not add a second one: `zend_load_extension_handle` refuses a duplicate and prints
+ * "Cannot load Zend OPcache - it was already loaded" to stderr. */
+static int host_loads_opcache(void) {
+    const char *cursor = g_ini;
+    while (*cursor) {
+        const char *line_end = strchr(cursor, '\n');
+        size_t len = line_end ? (size_t)(line_end - cursor) : strlen(cursor);
+        /* Skip leading whitespace so an indented ini entry still matches. */
+        const char *s = cursor;
+        while (len > 0 && (*s == ' ' || *s == '\t')) {
+            s++;
+            len--;
+        }
+        if (len >= 14 && strncasecmp(s, "zend_extension", 14) == 0) {
+            const char *p = s + 14;
+            const char *end = s + len;
+            while (p < end) {
+                if (end - p >= 7 && strncasecmp(p, "opcache", 7) == 0) {
+                    return 1;
+                }
+                p++;
+            }
+        }
+        if (!line_end) {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    return 0;
+}
+
 /* Compose the ini PHP is started with: defaults, then the host's lines.
  *
  * `html_errors=0` is here for a different reason from the rest. HTML error
@@ -900,6 +1059,24 @@ static int build_effective_ini(void) {
         g_ini_effective[len++] = '\n';
     }
     g_ini_effective[len] = '\0';
+    /* **OPcache, when it is a shared extension and the host has not already loaded it.** PHP 8.3
+     * and 8.4 build OPcache shared, so without a `zend_extension` line the engine has no
+     * accelerator at all -- `opcache_get_status()` and `opcache_is_script_cached()` are
+     * undefined, and every script is compiled from source per request. PHP 8.5 has it builtin and
+     * warns about a `zend_extension` line for it, which `find_opcache_extension` rules out by
+     * returning nothing when the file is absent. The line goes after the host's own, so a host
+     * that loads OPcache itself (with its own path or `zend_extension=opcache`) still wins and
+     * there is no duplicate. */
+    if (!host_loads_opcache()) {
+        char opcache_path[4096];
+        if (find_opcache_extension(opcache_path, sizeof(opcache_path)) > 0) {
+            int n = snprintf(g_ini_effective + len, sizeof(g_ini_effective) - len,
+                             "zend_extension=%s\n", opcache_path);
+            if (n < 0 || (size_t)n >= sizeof(g_ini_effective) - len) {
+                g_ini_effective[len] = '\0';
+            }
+        }
+    }
     return 0;
 }
 
@@ -1146,7 +1323,24 @@ static int vphp_module_startup(sapi_module_struct *sapi_module) {
  * output_buffering=0 and implicit_flush=1, and those are the wrong defaults
  * for a server that buffers whole responses. */
 static sapi_module_struct g_sapi_module = {
-    "volucer",                     /* name */
+    /* **`fastcgi`, not `volucer`.** OPcache's `accel_find_sapi()` (ext/opcache/ZendAccelerator.c)
+     * allows only a fixed list of SAPI names -- `apache`, `fastcgi`, `cli-server`, `cgi-fcgi`,
+     * `fpm-fcgi`, `apache2handler`, `litespeed`, `uwsgi`, `fuzzer`, `frankenphp`, `ngx-php` --
+     * plus `cli`/`phpdbg` with `opcache.enable_cli=1`, and it compares `sapi_module.name` with
+     * `strcmp`. A name outside that list leaves the extension loaded but `accel_startup_ok` false:
+     * `opcache_get_status()` returns false and every script is recompiled per request. Measured on
+     * PHP 8.3.38: with `volucer` OPcache refused to start with "Opcode Caching is only supported in
+     * Apache, FPM, FastCGI, ..."; with `fastcgi` the serve suite's OPcache assertions pass.
+     *
+     * PHP 8.5 dropped the allowlist entirely (only `cli`/`phpdbg` are special-cased there), so this
+     * name matters for 8.3 and 8.4 and is harmless on 8.5. `fastcgi` is chosen over `apache`
+     * because neither is special-cased anywhere else in the tree -- grep of 8.3.38, 8.4.24 and
+     * 8.5.13 finds no `sapi_module.name` comparison against either name outside OPcache's list --
+     * and a `php-fastcgi.ini` in a searched directory (cwd included) is a real, harmless php.ini
+     * candidate, while `apache` would misreport `PHP_SAPI` as an Apache module name.
+     *
+     * The pretty name stays ours: it is what `phpinfo()` prints as "Server API". */
+    "fastcgi",                     /* name */
     "Volucer PHP Runtime",         /* pretty_name */
     vphp_module_startup,           /* startup: the standard module boot, one argument */
     php_module_shutdown_wrapper,   /* shutdown */
@@ -1182,7 +1376,13 @@ static sapi_module_struct g_sapi_module = {
     NULL,                          /* ini_entries: filled before startup */
     vphp_additional_functions,     /* additional_functions */
     NULL,                          /* input_filter_init */
+#if PHP_VERSION_ID >= 80500
+    /* **`pre_request_init` exists in 8.5's `sapi_module_struct` and not in 8.3/8.4's.** MSVC
+     * rejects an initialiser with one element too many (`C2078`), which is how this was found:
+     * the struct had it unconditionally, so a Windows 8.3 build failed while Linux only warned
+     * (`-Wexcess-initializers` is off with `-W0`). Guarding it is the only portable spelling. */
     NULL                           /* pre_request_init */
+#endif
 };
 
 /* -------------------------------------------------------- response capture */

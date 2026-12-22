@@ -132,6 +132,21 @@ fn compile_shim(sdk: &Sdk) {
         build.std("gnu17");
     }
 
+    // **The SDK's `lib/` as a build-time fallback for locating a shared OPcache.** The shim finds
+    // `opcache.so` beside the engine through `dladdr` on a `libphp` symbol; a *statically* linked
+    // engine has no such file, so `dladdr` reports this binary's directory instead. The static
+    // Linux host is the case that needs the fallback (the `serve` job on PHP 8.3, whose OPcache is
+    // shared and ships in the SDK's `lib/`). A packaged static host does not exist: a module cannot
+    // link a static engine. Windows needs no fallback -- the engine is a DLL located by name -- and
+    // passing a quoted path through MSVC's `/D` is not worth the quoting risk.
+    if cfg!(unix) {
+        if let Some(dir) = sdk.lib_dir.to_str() {
+            let escaped = dir.replace('\\', "\\\\").replace('"', "\\\"");
+            let quoted = format!("\"{escaped}\"");
+            build.define("VPHP_SDK_LIB_DIR", Some(quoted.as_str()));
+        }
+    }
+
     for dir in sdk.include_dirs() {
         build.include(dir);
     }

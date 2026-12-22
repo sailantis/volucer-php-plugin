@@ -161,11 +161,7 @@ fn run() -> Result<(), String> {
     shipped.push(module_name.clone());
 
     if let Some(target) = engine_link {
-        let link = out.join(if cfg!(windows) {
-            "php8ts.dll"
-        } else {
-            "libphp.so"
-        });
+        let link = out.join(engine_file_name(engine));
         if link.exists() {
             std::fs::remove_file(&link).ok();
         }
@@ -183,17 +179,12 @@ fn run() -> Result<(), String> {
     } else {
         // A distro's shared engine is often named `libphp8.5.so` while the module links `libphp.so`
         // and the loader looks for `libphp.so` via `$ORIGIN`; shipping it under the name the module
-        // links is what lets `verify` and `dlopen` find it.
-        #[cfg(unix)]
-        let shipped_name = "libphp.so".to_string();
-        #[cfg(windows)]
-        let shipped_name = engine
-            .file_name()
-            .ok_or_else(|| format!("{} has no file name", engine.display()))?
-            .to_string_lossy()
-            .into_owned();
-        copy(engine, &out.join(&shipped_name))?;
-        shipped.push(shipped_name);
+        // links is what lets `verify` and `dlopen` find it. On macOS the name is `libphp.dylib`
+        // -- the module links `@rpath/libphp.dylib`, and shipping `libphp.so` there produced a
+        // package whose module could not load on any machine.
+        let engine_name = engine_file_name(engine);
+        copy(engine, &out.join(&engine_name))?;
+        shipped.push(engine_name);
 
         // 3. The engine's closure. `deplister` is the tree's own answer to "what does this need", so it
         //    is used when present; otherwise the sibling DLLs, which is the layout a PHP tree has.
@@ -208,6 +199,22 @@ fn run() -> Result<(), String> {
             copy(&dependency, &out.join(&name))?;
             shipped.push(name);
         }
+    }
+
+    // **OPcache, when the PHP build makes it a shared extension (8.3 and 8.4).** `build-php-sdk.sh`
+    // copies it beside the engine and the runtime zip on Windows carries it under `ext/`; the
+    // shim finds it through the engine's own directory and loads it with `zend_extension=`, which
+    // is what makes `opcache_get_status()` exist at all on those versions. Leaving it out of the
+    // package is a package that works on the build machine (the SDK has the file) and has no
+    // accelerator anywhere else. PHP 8.5 has it builtin and there is nothing to copy.
+    if let Some(opcache) = opcache_extension(&sdk) {
+        let name = opcache
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", opcache.display()))?
+            .to_string_lossy()
+            .into_owned();
+        copy(&opcache, &out.join(&name))?;
+        shipped.push(name);
     }
 
     let mut host_name = None;
@@ -330,6 +337,40 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::copy(from, to)
         .map(|_| ())
         .map_err(|err| format!("copy {} -> {}: {err}", from.display(), to.display()))
+}
+
+/// The file name the shared engine is shipped under, which is the name the module links.
+///
+/// A distro's engine may be `libphp8.5.so` or `libphp.dylib`; the module's rpath and NEEDED name
+/// are `libphp.so` on ELF and `libphp.dylib` on Mach-O (`package.rs` previously hardcoded `.so`
+/// for both, and a macOS package whose module links `@rpath/libphp.dylib` could not load). On
+/// Windows the engine's own name carries the threading model (`php8ts.dll` or `php8.dll`), so it
+/// is kept rather than replaced.
+fn engine_file_name(engine: &Path) -> String {
+    if cfg!(windows) {
+        engine
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "php8ts.dll".to_string())
+    } else if cfg!(target_os = "macos") {
+        "libphp.dylib".to_string()
+    } else {
+        "libphp.so".to_string()
+    }
+}
+
+/// The shared OPcache extension for a PHP build that makes it one (8.3 and 8.4), when present.
+///
+/// 8.3 and 8.4 build OPcache as a shared extension unconditionally; 8.5 makes it builtin and ships
+/// no `opcache.so`/`php_opcache.dll`. The lookup matches where `build-php-sdk.sh` and the Windows
+/// runtime zip put it: beside the engine on Unix, under `ext/` on Windows.
+fn opcache_extension(sdk: &Sdk) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let ext = sdk.root.join("ext").join("php_opcache.dll");
+        return ext.is_file().then_some(ext);
+    }
+    let so = sdk.lib_dir.join("opcache.so");
+    so.is_file().then_some(so)
 }
 
 /// The module this workspace builds, in a release profile.

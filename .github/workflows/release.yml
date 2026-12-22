@@ -26,7 +26,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PHP_VERSION: "8.5.14"
 
 jobs:
   preflight:
@@ -47,7 +46,7 @@ jobs:
           echo "${GITHUB_REF_NAME} matches the volucer-module pin"
 
   build:
-    name: Package (${{ matrix.platform.target }}, ${{ matrix.flavour }})
+    name: Package (${{ matrix.platform.target }}, ${{ matrix.flavour }}, php ${{ matrix.php }})
     needs: preflight
     strategy:
       fail-fast: false
@@ -59,7 +58,14 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-2022
             target: x86_64-pc-windows-msvc
+          # `macos-26` is the Intel image and `macos-26-arm64` the Apple Silicon one (the runner
+          # readmes list `chromedriver-mac-x64` and `chromedriver-mac-arm64` respectively).
+          - os: macos-26
+            target: x86_64-apple-darwin
+          - os: macos-26-arm64
+            target: aarch64-apple-darwin
         flavour: [zts, nts]
+        php: ["8.5.14", "8.3.38"]
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 90
     steps:
@@ -79,8 +85,17 @@ jobs:
             libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev \
             libssl-dev libcurl4-openssl-dev pkg-config gcc g++ make
 
-      - name: Build the shared embed SDK (Linux)
-        if: runner.os == 'Linux'
+      - name: Install a macOS package provider for the PHP build dependencies
+        if: runner.os == 'macOS'
+        # Homebrew is what the GitHub macOS runners ship; no bottles are published for x86_64 on
+        # Homebrew 7 (Intel is Tier 3), so `brew install` builds from source there. That is slower
+        # and is why this step asks for no `--quiet` suppression of progress.
+        run: |
+          set -euo pipefail
+          brew install oniguruma openssl@3 sqlite zlib pkgconf
+
+      - name: Build the shared embed SDK (Linux and macOS)
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/php-src"
@@ -88,10 +103,12 @@ jobs:
           mkdir -p "$work"
           curl -fsSL "https://www.php.net/distributions/php-${PHP_VERSION}.tar.gz" -o "$RUNNER_TEMP/php.tar.gz"
           tar xzf "$RUNNER_TEMP/php.tar.gz" -C "$work" --strip-components=1
-          JOBS="$(nproc)" ./scripts/build-php-sdk.sh "$work" "$sdk" shared "${{ matrix.flavour }}"
+          JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)" ./scripts/build-php-sdk.sh "$work" "$sdk" shared "${{ matrix.flavour }}"
           echo "PHP_SDK_PATH=$sdk" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           echo "$sdk/lib" >> "$GITHUB_PATH"
+        env:
+          PHP_VERSION: ${{ matrix.php }}
 
       # --------------------------------------------------------------- Windows
       - name: Assemble the embed SDK (Windows)
@@ -99,11 +116,12 @@ jobs:
         shell: pwsh
         # The runtime zip and the devel pack are published separately and neither is an SDK; the
         # script merges them for one exact version and refuses anything else. `-Nts` assembles the
-        # non-thread-safe pair the `nts` package is built against.
+        # non-thread-safe pair the `nts` package is built against. `-Version` picks the branch and
+        # the toolset tag its zip is published under (`vs16` for 8.3, `vs17` for 8.5).
         run: |
           $sdk = Join-Path $env:RUNNER_TEMP "php-sdk\${{ matrix.flavour }}"
           $nts = if ("${{ matrix.flavour }}" -eq "nts") { @{ Nts = $true } } else { @{} }
-          ./scripts/build-php-sdk.ps1 -Dest $sdk @nts
+          ./scripts/build-php-sdk.ps1 -Dest $sdk -Version "${{ matrix.php }}" @nts
 
           # Assert the fact the package claims rather than trusting the script's exit code.
           $inspect = (cargo run -q -p volucer-php-sdk --release --example inspect -- $sdk) -join "`n"
@@ -151,18 +169,27 @@ jobs:
               "$out" --threading "${{ matrix.flavour }}"
           fi
         shell: bash
+        env:
+          PHP_VERSION: ${{ matrix.php }}
 
-      - name: Archive the package (Linux)
-        if: runner.os == 'Linux'
+      - name: Archive the package (Linux and macOS)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           TARGET: ${{ matrix.platform.target }}
           FLAVOUR: ${{ matrix.flavour }}
+          PHP_VERSION: ${{ matrix.php }}
         run: |
           set -euo pipefail
           name="volucer-php-${PHP_VERSION}-${FLAVOUR}-${TARGET}"
           tar -czf "${name}.tar.gz" -C out "php-${PHP_VERSION}-${FLAVOUR}"
-          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          # `sha256sum` is GNU; macOS ships `shasum -a 256` and no `sha256sum`. Both write the
+          # same `<hex>  <file>` line, which the Linux verify job checks with `sha256sum -c`.
+          if command -v sha256sum >/dev/null; then
+            sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          else
+            shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          fi
           echo "ARCHIVE_NAME=${name}.tar.gz" >> "$GITHUB_ENV"
 
       - name: Archive the package (Windows)
@@ -171,6 +198,7 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
           FLAVOUR: ${{ matrix.flavour }}
+          PHP_VERSION: ${{ matrix.php }}
         run: |
           $name = "volucer-php-$env:PHP_VERSION-$env:FLAVOUR-$env:TARGET"
           $dir = "out\php-$env:PHP_VERSION-$env:FLAVOUR"
@@ -272,11 +300,15 @@ jobs:
           set -euo pipefail
           for d in unpacked/*/php-*; do
             name="$(basename "$(dirname "$d")")"
+            # `volucer-php-<version>-<flavour>-<target>`: the version is what sits between the
+            # prefix and the flavour, so it is read from the archive name rather than a constant
+            # now that the release carries two PHP versions.
+            version="$(printf '%s' "$name" | sed 's/^volucer-php-\([0-9.]*\)-[a-z]*-.*/\1/')"
             echo "== $name ($d)"
             cat "$d/plugin.toml"
             grep -qx 'abi = "1.0"' "$d/plugin.toml"
             grep -qx "language = \"php\"" "$d/plugin.toml"
-            grep -qx "runtime = \"${PHP_VERSION}\"" "$d/plugin.toml"
+            grep -qx "runtime = \"${version}\"" "$d/plugin.toml"
             grep -qx "target = \"$(printf '%s' "$name" | sed 's/^volucer-php-[0-9.]*-[a-z]*-//')\"" "$d/plugin.toml"
             grep -qx "threading = \"$(basename "$d" | sed 's/.*-//')\"" "$d/plugin.toml"
             case "$name" in
@@ -286,9 +318,30 @@ jobs:
                 test -f "$d/volucer_php.dll"
                 ls "$d"/*.dll | grep -qiE '/(php8ts|php8)\.dll$'
                 ;;
+              *apple-darwin*)
+                # macOS: the module is `volucer_php.dylib` and the engine `libphp.dylib`; both
+                # differ from Linux in extension, and `package.rs` hardcoded `.so` for both once.
+                test -f "$d/volucer_php.dylib"
+                test -f "$d/libphp.dylib"
+                ;;
               *)
                 test -f "$d/volucer_php.so"
                 test -f "$d/libphp.so"
+                ;;
+            esac
+            # **OPcache is a shared extension only on 8.3 and 8.4.** PHP 8.5 makes it builtin, and
+            # the package must not carry a file the engine will warn about. The `case` is the
+            # same branch distinction the version numbers encode.
+            case "$version" in
+              8.3.*|8.4.*)
+                case "$name" in
+                  *windows*) test -f "$d/php_opcache.dll" ;;
+                  *) test -f "$d/opcache.so" ;;
+                esac
+                ;;
+              8.5.*)
+                test ! -e "$d/opcache.so"
+                test ! -e "$d/php_opcache.dll"
                 ;;
             esac
             case "$d" in
@@ -306,7 +359,7 @@ jobs:
                     readelf -d "$d/$host" | grep -q '\$ORIGIN'
                     # Runs from the package with no LD_LIBRARY_PATH: the engine beside it is found
                     # or this fails with "libphp.so: cannot open shared object file".
-                    (cd "$d" && env -u LD_LIBRARY_PATH "./$host" --version) | grep -q "php ${PHP_VERSION}"
+                    (cd "$d" && env -u LD_LIBRARY_PATH "./$host" --version) | grep -q "php ${version}"
                     ;;
                 esac
                 ;;
@@ -317,17 +370,20 @@ jobs:
             esac
           done
 
-      - name: There is a package for every target and flavour
+      - name: There is a package for every target, flavour and PHP version
         run: |
           set -euo pipefail
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            for flavour in zts nts; do
-              ext=tar.gz
-              [ "$target" = x86_64-pc-windows-msvc ] && ext=zip
-              test -s "dist/volucer-php-${PHP_VERSION}-${flavour}-${target}.${ext}" || {
-                echo "::error::missing volucer-php-${PHP_VERSION}-${flavour}-${target}.${ext}"
-                exit 1
-              }
+          for version in 8.5.14 8.3.38; do
+            for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+                          x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+              for flavour in zts nts; do
+                ext=tar.gz
+                [ "$target" = x86_64-pc-windows-msvc ] && ext=zip
+                test -s "dist/volucer-php-${version}-${flavour}-${target}.${ext}" || {
+                  echo "::error::missing volucer-php-${version}-${flavour}-${target}.${ext}"
+                  exit 1
+                }
+              done
             done
           done
 
