@@ -47,7 +47,7 @@ jobs:
           echo "${GITHUB_REF_NAME} matches the volucer-module pin"
 
   build:
-    name: Package (${{ matrix.target }}, ${{ matrix.flavour }})
+    name: Package (${{ matrix.platform.target }}, ${{ matrix.flavour }})
     needs: preflight
     strategy:
       fail-fast: false
@@ -156,7 +156,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.platform.target }}
           FLAVOUR: ${{ matrix.flavour }}
         run: |
           set -euo pipefail
@@ -169,7 +169,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.platform.target }}
           FLAVOUR: ${{ matrix.flavour }}
         run: |
           $name = "volucer-php-$env:PHP_VERSION-$env:FLAVOUR-$env:TARGET"
