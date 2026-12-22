@@ -434,7 +434,10 @@ jobs:
           # a script file: the default mode is `resident`, and that one refuses at parse time without
           # `--script` ("--serve-mode resident needs --script"), which is what this step printed
           # before the flag was added — a usage error rather than the engine decision under test.
-          output=$(./target/release/volucer-php-host --serve --serve-mode per-request \
+          # `timeout`: with an NTS engine and a script-free mode the host genuinely starts and
+          # waits for connections, so without a deadline this step never finishes — measured as a
+          # job stuck for 16 minutes in "The host refuses a thread-safe engine by name".
+          output=$(timeout 10 ./target/release/volucer-php-host --serve --serve-mode per-request \
             --listen "unix:$RUNNER_TEMP/never.sock" 2>&1 || true)
           echo "$output"
           # This SDK is NTS, so the correct outcome is a successful start. If a ZTS engine were ever
