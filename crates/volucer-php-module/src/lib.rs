@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use volucer_php_ffi::{
-    detach_current_thread, execute_attached, run_worker_raw, worker_supported, Engine, Handle,
-    Outcome, Request, Response,
+    detach_current_thread, execute_attached, execute_attached_deferred, finish_request,
+    run_worker_raw, worker_supported, Engine, Handle, Outcome, Request, Response,
 };
 
 /// The ABI this module implements. Mirrors `VM_ABI_VERSION` in the header.
@@ -50,6 +50,9 @@ pub const ABI_VERSION: c_int = 1;
 pub mod cap {
     /// `vm_worker_run` is exported and this engine can keep one request alive across many.
     pub const WORKER: u32 = 1;
+    /// `vm_execute_deferred` and `vm_request_finish` are exported: an answer can be handed back
+    /// while the interpreter's request is still open, and torn down afterwards.
+    pub const DEFERRED_FINISH: u32 = 2;
 }
 
 /// The `VM_OK`/`VM_ERR_*` and `VM_OUTCOME_*` values.
@@ -550,6 +553,46 @@ pub extern "C" fn vm_thread_detach() {
 /// must point to a writable [`VmResponse`]. Both must be non-NULL.
 #[no_mangle]
 pub unsafe extern "C" fn vm_execute(request: *const VmRequest, out: *mut VmResponse) -> c_int {
+    // SAFETY: forwarded unchanged; the caller's obligation is described above.
+    unsafe { execute_entry(request, out, false) }
+}
+
+/// Run one script and fill `out` with its response, **leaving the PHP request open**.
+///
+/// The host renders and sends the answer while the interpreter's request is still live, then calls
+/// `vm_request_finish` on the same thread. Destructors, shutdown functions, `RSHUTDOWN` and the INI
+/// restore therefore run concurrent with the front-end's write rather than in front of it.
+///
+/// # Safety
+///
+/// As [`vm_execute`]. Every `VM_OK` return must be paired with exactly one `vm_request_finish` on
+/// the same thread before the next `vm_execute`/`vm_execute_deferred` on it; a `VM_ERR_*` return
+/// leaves no request open.
+#[no_mangle]
+pub unsafe extern "C" fn vm_execute_deferred(
+    request: *const VmRequest,
+    out: *mut VmResponse,
+) -> c_int {
+    // SAFETY: forwarded unchanged; the caller's obligation is described above.
+    unsafe { execute_entry(request, out, true) }
+}
+
+/// Tears down the request left open by `vm_execute_deferred` on this thread.
+///
+/// Returns 1 when a request was active and has been shut down, 0 when there was none. Safe to call
+/// twice, and safe on a thread that never ran a deferred request.
+#[no_mangle]
+pub extern "C" fn vm_request_finish() -> c_int {
+    let result = catch_unwind(AssertUnwindSafe(|| c_int::from(finish_request())));
+    result.unwrap_or_else(|payload| fail(rc::ERR_PANIC, &panic_message(&payload)))
+}
+
+/// The shared body of [`vm_execute`] and [`vm_execute_deferred`].
+///
+/// # Safety
+///
+/// As [`vm_execute`].
+unsafe fn execute_entry(request: *const VmRequest, out: *mut VmResponse, deferred: bool) -> c_int {
     if out.is_null() {
         return fail(rc::ERR_BAD_ARGUMENT, "vm_execute: `out` was NULL");
     }
@@ -557,10 +600,17 @@ pub unsafe extern "C" fn vm_execute(request: *const VmRequest, out: *mut VmRespo
     unsafe { ptr::write(out, zeroed_response()) };
 
     // SAFETY: `out` is non-NULL and was just zeroed; `request` is validated inside.
-    let result = catch_unwind(AssertUnwindSafe(|| unsafe { execute_inner(request, out) }));
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+        execute_inner(request, out, deferred)
+    }));
     result.unwrap_or_else(|payload| {
         // SAFETY: `out` is valid and holds only module-owned state, which `vm_response_free` can
         // release. Doing it here keeps a panic from leaking what a partial fill allocated.
+        if deferred {
+            // A panic mid-request would otherwise leave the request open on a thread the host is
+            // about to reuse; closing it here is the same recovery `vphp_request_begin` performs.
+            let _ = finish_request();
+        }
         unsafe { vm_response_free(out) };
         fail(rc::ERR_PANIC, &panic_message(&payload))
     })
@@ -610,11 +660,11 @@ pub extern "C" fn vm_last_error() -> *const c_char {
 /// where it is.
 #[no_mangle]
 pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
+    let mut bits = cap::DEFERRED_FINISH;
     if worker_supported() {
-        cap::WORKER
-    } else {
-        0
+        bits |= cap::WORKER;
     }
+    bits
 }
 
 /// Adopt an engine inherited through `fork()` in a prefork worker.
@@ -740,7 +790,7 @@ fn zeroed_response() -> VmResponse {
 /// # Safety
 ///
 /// `request` must be valid or NULL, and `out` must be a valid, zeroed [`VmResponse`].
-unsafe fn execute_inner(request: *const VmRequest, out: *mut VmResponse) -> c_int {
+unsafe fn execute_inner(request: *const VmRequest, out: *mut VmResponse, deferred: bool) -> c_int {
     if request.is_null() {
         return fail(rc::ERR_BAD_ARGUMENT, "vm_execute: `request` was NULL");
     }
@@ -848,9 +898,14 @@ unsafe fn execute_inner(request: *const VmRequest, out: *mut VmResponse) -> c_in
         timeout: (raw.timeout_seconds > 0).then_some(raw.timeout_seconds as u64),
     };
 
-    // The thread attached in `vm_thread_attach`; `execute_attached` reports `NotAttached` if it did
-    // not, which is why no separate check is needed here.
-    match execute_attached(script, &request) {
+    // The thread attached in `vm_thread_attach`; `execute_attached*` reports `NotAttached` if it
+    // did not, which is why no separate check is needed here.
+    let executed = if deferred {
+        execute_attached_deferred(script, &request)
+    } else {
+        execute_attached(script, &request)
+    };
+    match executed {
         Ok(response) => {
             // SAFETY: non-NULL and zeroed, as `vm_execute` documents.
             unsafe { fill(out, response) };

@@ -106,7 +106,11 @@ enum {
 enum {
     /* `vm_worker_run` is exported, and this engine can keep one PHP request
      * alive across many HTTP requests. */
-    VM_CAP_WORKER = 1
+    VM_CAP_WORKER = 1,
+    /* `vm_execute_deferred` and `vm_request_finish` are exported: a per-request
+     * answer can be delivered while the PHP request is still open, and torn down
+     * afterwards (what fastcgi_finish_request() gives php-fpm). */
+    VM_CAP_DEFERRED_FINISH = 2
 };
 
 /* How one request ended, reported in vm_response.outcome.
@@ -305,6 +309,27 @@ VM_API void vm_thread_detach(void);
  *
  * On VM_OK the host must call vm_response_free(out) exactly once. */
 VM_API int vm_execute(const vm_request *request, vm_response *out);
+
+/* Run one script and fill `out` with its response, LEAVING THE PHP REQUEST OPEN.
+ *
+ * Same arguments, validation and return codes as vm_execute(). On VM_OK the
+ * response is complete and valid, and so are all the request's observable
+ * effects (shutdown functions have run and output has been captured) — but
+ * php_request_shutdown() has not run yet. The host delivers the answer, then
+ * calls vm_request_finish() on the same thread, so destructors, extension
+ * RSHUTDOWNs, session writes and the INI restore overlap the client write
+ * instead of delaying it.
+ *
+ * Every VM_OK return must be paired with exactly one vm_request_finish() on
+ * the same thread before the next vm_execute()/vm_execute_deferred(). A VM_ERR_*
+ * return leaves no request open. Advertised by VM_CAP_DEFERRED_FINISH. */
+VM_API int vm_execute_deferred(const vm_request *request, vm_response *out);
+
+/* Tear down the request vm_execute_deferred() left open on this thread.
+ *
+ * Returns 1 when a request was active and has been shut down, 0 when there was
+ * none. Idempotent, and safe on a thread that never ran a deferred request. */
+VM_API int vm_request_finish(void);
 
 /* Release a response's allocations and zero the struct. Safe to call twice, and
  * safe to call on a zeroed struct. */

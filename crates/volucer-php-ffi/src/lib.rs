@@ -1141,6 +1141,85 @@ pub fn execute_attached(
     }
 }
 
+/// Run one script and capture its response **without** shutting the request down yet.
+///
+/// Returns the captured [`Response`]; the PHP request remains active on this thread until
+/// [`finish_request`] is called. The point is to let a host render and put the answer on the wire
+/// *while* the interpreter runs destructors, `RSHUTDOWN` and the INI restore — what php-fpm's
+/// `fastcgi_finish_request()` gives — instead of serialising teardown with the client write.
+///
+/// Every successful call must be paired with exactly one [`finish_request`] on the same thread
+/// before the next request begins. `shim::request_begin` also closes a request still open, so a
+/// missed call is not corruption; it is only a missed overlap.
+///
+/// # Errors
+///
+/// The same set [`execute_attached`] reports.
+pub fn execute_attached_deferred(
+    script: impl AsRef<Path>,
+    request: &Request<'_>,
+) -> Result<Response, Error> {
+    let script = to_cstring(script.as_ref().as_os_str(), "script path")?;
+    let prepared = request.prepare()?.with_path(&script);
+
+    let code = shim::request_begin(&prepared.raw);
+    if code != rc::OK {
+        return Err(match code {
+            rc::NO_ENGINE => Error::NoEngine,
+            rc::NOT_ATTACHED => Error::NotAttached,
+            _ => Error::RequestStartup,
+        });
+    }
+    let code = shim::request_execute(script.as_ptr());
+    match code {
+        rc::NO_ENGINE => {
+            shim::request_finish();
+            Err(Error::NoEngine)
+        }
+        rc::NOT_ATTACHED => {
+            shim::request_finish();
+            Err(Error::NotAttached)
+        }
+        rc::NO_REQUEST => {
+            shim::request_finish();
+            Err(Error::RequestStartup)
+        }
+        other => {
+            // **The request's C strings must outlive this call.** `SG(request_info)` keeps the
+            // pointers `prepared` handed it — method, URI, query, content type, cookie, the
+            // path-translated script, the server-key and server-value arrays — and
+            // `php_request_shutdown()` reads them (`sapi_deactivate()` drains any unread body
+            // through `g_body` and every extension's RSHUTDOWN may read `SG(request_info)`). They
+            // lived on this stack frame and were freed when it returned; a deferred request keeps
+            // them alive on the thread until `finish_request()` has torn the request down.
+            DEFERRED.with(|slot| *slot.borrow_mut() = Some((prepared, script)));
+            Ok(Response::capture(outcome_from(other)))
+        }
+    }
+}
+
+thread_local! {
+    /// The strings a deferred request handed the engine, kept alive until it is finished.
+    ///
+    /// `PreparedRequest`'s own `raw` points into its `CString` fields and into the script
+    /// `CString`, and moving the tuple into this slot does not move those heap buffers. A plain
+    /// `RefCell` rather than `Mutex`: a request is open on one thread and closed on the same one.
+    static DEFERRED: std::cell::RefCell<Option<(PreparedRequest, CString)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tear down the request left open by [`execute_attached_deferred`] on this thread.
+///
+/// Returns `true` when a request was active and has been shut down, `false` when there was none —
+/// which is the case for an eager module and for a host that called this twice. Idempotent by
+/// construction: the shim reports whether it finished anything.
+pub fn finish_request() -> bool {
+    let finished = shim::request_finish() != 0;
+    // Released only after the shim has finished: until then `SG(request_info)` still points at them.
+    DEFERRED.with(|slot| *slot.borrow_mut() = None);
+    finished
+}
+
 /// Detach the calling thread from the engine, releasing its PHP state.
 ///
 /// The counterpart to [`Handle::attach`] for hosts that attach per lane and then call

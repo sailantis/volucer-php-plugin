@@ -1137,3 +1137,66 @@ echo ini_get('max_execution_time');
         "set_time_limit(1) from userland must still arm PHP's timer and fire"
     );
 }
+
+#[test]
+fn a_deferred_request_runs_its_destructors_only_at_finish() {
+    // The split lifecycle the module's `vm_execute_deferred` uses: the answer is captured while the
+    // request is still open, and an object's destructor — which writes a marker file — does not run
+    // until `finish_request()`. If the teardown ran before the response came back there would be no
+    // overlap to gain, and if it never ran the file would be missing after the finish.
+    if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+    if !engine_is_thread_safe() {
+        eprintln!(
+            "skip a_deferred_request_runs_its_destructors_only_at_finish: this engine is NTS"
+        );
+        return;
+    }
+    let dir = scratch("deferred");
+    let marker = dir.join("destructed");
+    let script = write(
+        &dir,
+        "index.php",
+        &format!(
+            r#"<?php
+class Marker {{
+    public function __destruct() {{ file_put_contents({:?}, 'gone'); }}
+}}
+$m = new Marker();
+echo "body";
+"#,
+            marker.display().to_string()
+        ),
+    );
+    let request = get(&script);
+    let thread = engine().attach().expect("attach");
+
+    // `execute_attached_deferred` leaves the request open; the response is already complete, but
+    // PHP's shutdown — destructors included — has not run.
+    let response = volucer_php_ffi::execute_attached_deferred(&script, &request)
+        .expect("the deferred request runs");
+    assert_eq!(
+        response.body, b"body",
+        "the body is captured before teardown"
+    );
+    assert!(
+        !marker.exists(),
+        "a destructor must not have run before the host finished the request"
+    );
+
+    assert!(
+        volucer_php_ffi::finish_request(),
+        "finish_request reports it closed the open request"
+    );
+    assert!(
+        marker.exists(),
+        "the destructor must have run by the time finish_request returns"
+    );
+    assert!(
+        !volucer_php_ffi::finish_request(),
+        "finish_request is idempotent once no request is open"
+    );
+    drop(thread);
+}
