@@ -227,7 +227,27 @@ else
 fi
 
 echo "==> building"
-make -j"$JOBS" > "$DEST.make.log" 2>&1 || { echo "build failed:"; tail -40 "$DEST.make.log"; exit 1; }
+
+# **Bind the shared engine's own calls to its own definitions (`-Wl,-Bsymbolic-functions`).**
+# An embed engine built with `--enable-embed=shared` is a PIC DSO, and without this every
+# intra-engine call to a PHP symbol still goes through the PLT, where a host or extension could
+# interpose it. That is not hypothetical: `execute_ex` alone had 157 PLT calls (`_emalloc`,
+# `_efree`, `zend_hash_find_known_hash`, `rc_dtor_func`, ...), and binding them locally measured
+# 157 -> 1 and moved `/echo` 46.6k -> 50.2k, `/items-fast` 12.1k -> 12.4k, `/t.php` 101k -> 105k
+# rps. A statically linked engine (ePHPm, php-fpm) has no PLT to pay for, which is the whole
+# reason its loop was faster on the same engine sources.
+#
+# Passed as `LDFLAGS`, not `EXTRA_LDFLAGS`: the Makefile sets `EXTRA_LDFLAGS = -avoid-version
+# -module` and libtool turns that into the `libphp.so` SONAME. Overriding `EXTRA_LDFLAGS` drops
+# `-avoid-version` and renames the library to `libphp.so.0`; `LDFLAGS` is already in the link
+# line and carries no Makefile default, so it adds our flag without perturbing the soname.
+# ELF-only: Mach-O's ld64 has no `-Bsymbolic-functions`.
+LINK_LDFLAGS=
+if [ "$(uname -s)" != "Darwin" ]; then
+    LINK_LDFLAGS="-Wl,-Bsymbolic-functions"
+fi
+make -j"$JOBS" LDFLAGS="$LINK_LDFLAGS" > "$DEST.make.log" 2>&1 \
+    || { echo "build failed:"; tail -40 "$DEST.make.log"; exit 1; }
 
 echo "==> assembling $DEST"
 rm -rf "$DEST"

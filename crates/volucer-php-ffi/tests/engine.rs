@@ -1024,3 +1024,116 @@ echo $db->query('SELECT 1')->fetchColumn() === 1 ? 'ok' : 'no';
         );
     }
 }
+
+/// **The request's own deadline is what `max_execution_time` reports, and what fires.**
+///
+/// This is the per-thread-timer path (ZTS on Linux/FreeBSD, and the NTS host). The shim arms
+/// PHP's own timer with the request's budget and mirrors it into the `max_execution_time` INI
+/// entry, so `ini_get('max_execution_time')` is the enforced limit rather than the 0 the embed
+/// SAPI leaves behind, and `set_time_limit()` from userland still overrides it live. Before
+/// this, the shim wrote 0 for every ZTS request (the monitor enforced the real budget privately)
+/// so userland saw "no limit" and a request's budget could not be inspected at all.
+///
+/// Runs a request with a deadline and one with none; the budget must be visible per request,
+/// and a `set_time_limit()` inside the request must still take effect (the value and the
+/// timer both follow it).
+#[test]
+fn a_request_reports_the_deadline_it_is_running_under() {
+    if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+
+    let script = write(
+        &scratch("reports-deadline"),
+        "index.php",
+        r#"<?php
+$reported = ini_get('max_execution_time');
+set_time_limit(7);
+$after = ini_get('max_execution_time');
+echo "reported={$reported} after={$after}";
+"#,
+    );
+
+    let mut request = get(&script);
+    request.timeout = Some(30);
+    let response = execute_on_engine(&script, &request).expect("request runs");
+    assert_eq!(
+        response.body, b"reported=30 after=7",
+        "the request's own budget must be what ini_get('max_execution_time') reports, and \
+         set_time_limit() must still override it live"
+    );
+
+    let bare = execute_on_engine(&script, &get(&script)).expect("request runs");
+    assert_eq!(
+        bare.body, b"reported=0 after=7",
+        "a request with no deadline reports 0, not the previous request's budget"
+    );
+}
+
+/// **A timeout is enforced by PHP's own per-thread timer, so it fires with PHP's fatal and
+/// leaves no timer running after the request.**
+///
+/// This is the other half of the per-thread-timer path. The monitor build keeps PHP's timer off
+/// and raises the interrupt from a monitor thread, so a deadline there is delivered by
+/// `vm_interrupt`. Here the timer must be armed for the request and disarmed at its end: a
+/// second request on the same lane with no deadline must not inherit the first one's timer,
+/// and a script that calls `set_time_limit()` must still see PHP enforce it.
+///
+/// The first request spins under a one-second deadline and times out; the second asks for
+/// `ini_get('max_execution_time')` and sleeps past the first request's deadline in userland
+/// (`usleep` runs no opcodes the VM could interrupt, and a timer left armed would show up as a
+/// timeout when control returned). A third calls `set_time_limit(1)` and spins — userland
+/// re-arming must still fire.
+#[test]
+fn the_php_timer_is_disarmed_at_the_end_of_a_request() {
+    if !LINKED {
+        require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+
+    let spin = write(
+        &scratch("disarm-spin"),
+        "index.php",
+        "<?php while (true) { }",
+    );
+    let mut with_deadline = get(&spin);
+    with_deadline.timeout = Some(1);
+    let spun = execute_on_engine(&spin, &with_deadline).expect("request runs");
+    assert_eq!(
+        spun.outcome,
+        Outcome::Timeout,
+        "a one-second deadline must fire"
+    );
+
+    let sleeper = write(
+        &scratch("disarm-sleep"),
+        "index.php",
+        r#"<?php
+usleep(1200000);
+echo ini_get('max_execution_time');
+"#,
+    );
+    let after = execute_on_engine(&sleeper, &get(&sleeper)).expect("request runs");
+    assert_eq!(
+        after.outcome,
+        Outcome::Ok,
+        "a request with no deadline must not inherit the previous request's timer"
+    );
+    assert_eq!(
+        after.body, b"0",
+        "the deadline must have been disarmed, so max_execution_time is back to 0"
+    );
+
+    let self_armed = write(
+        &scratch("disarm-self-arm"),
+        "index.php",
+        "<?php set_time_limit(1); while (true) { }",
+    );
+    let armed = execute_on_engine(&self_armed, &get(&self_armed)).expect("request runs");
+    assert_eq!(
+        armed.outcome,
+        Outcome::Timeout,
+        "set_time_limit(1) from userland must still arm PHP's timer and fire"
+    );
+}

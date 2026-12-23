@@ -82,6 +82,31 @@ static char *vphp_strtok_r(char *str, const char *delim, char **saveptr) {
 #  define VPHP_HAS_DELAYED_OOM 1
 #endif
 
+/* **Which mechanism enforces a request's deadline.**
+ *
+ * `ZEND_MAX_EXECUTION_TIMERS` is PHP's per-thread POSIX timer: `timer_create` with
+ * `SIGEV_THREAD_ID` and `SIGRTMIN`, delivered to the owning thread and to no other
+ * (`Zend/zend_max_execution_timer.c`). `configure` enables it by default for a ZTS build on
+ * Linux and FreeBSD only; everywhere else `zend_set_timeout()` falls back to
+ * `setitimer(ITIMER_PROF)`, which is one timer for the whole process.
+ *
+ * Under ZTS that difference decides the mechanism:
+ *
+ *   - per-thread timer (Linux/FreeBSD) -- PHP's own timer is exactly right, so the shim arms
+ *     it on the lane thread and no monitor exists (`VPHP_PHP_PER_THREAD_TIMER`);
+ *   - `setitimer` (macOS, Windows) -- a process-wide timer cannot describe concurrent
+ *     requests, so the shim keeps its own monitor thread and a slot per lane instead
+ *     (`VPHP_DEADLINE_MONITOR`).
+ *
+ * An NTS build defines neither: there is one interpreter on one thread, so a process-wide
+ * timer is not a limitation and `vphp_arm_deadline` arms PHP's own directly. */
+#if defined(ZTS) && defined(ZEND_MAX_EXECUTION_TIMERS)
+#  define VPHP_PHP_PER_THREAD_TIMER 1
+#endif
+#if defined(ZTS) && !defined(VPHP_PHP_PER_THREAD_TIMER)
+#  define VPHP_DEADLINE_MONITOR 1
+#endif
+
 /* Per-thread storage. Under ZTS this must be real TLS: each PHP execution
  * thread has its own capture buffers and its own request pointers. */
 ZEND_TLS char *g_output;
@@ -263,15 +288,15 @@ static char g_ini_effective[VPHP_INI_MAX];
  * thread-local body pointer instead, so any stable address will do. */
 static int g_server_context_marker;
 
-/* Serialises writes to the engine's shared INI table.
+/* Serialises writes to the `max_execution_time` entry on the monitor build.
  *
- * zend_alter_ini_entry_chars() edits the process-global ini_directives hash. PHP keeps the
- * *modification stack* per thread, which makes a per-request override look thread-safe, but the hash
- * entry it mutates is not — two threads changing the same directive concurrently corrupt it. That
- * was measured as a SIGSEGV with four concurrent requests, on a suite that passes serially.
- *
- * Only the write is inside the lock, and only requests that carry a deadline take it, so a host
- * without timeouts never touches it. */
+ * Under ZTS `EG(ini_directives)` is a *per-thread* copy (`zend_copy_ini_directives()` runs for
+ * each thread from TSRM's new-thread handler), so two lanes altering the same directive touch
+ * separate hash tables and the lock is not what makes the write safe. It is kept for the one
+ * path that runs on the monitor build, where the directive is written as 0 and immediately
+ * followed by a disarm; the lock serialises that pair against nothing else in this file and
+ * costs a few hundred nanoseconds for the rare request that carries a deadline. The
+ * per-thread-timer path writes the directive with no lock at all. */
 #if defined(_WIN32)
 #  include <windows.h>
 static SRWLOCK g_ini_lock = SRWLOCK_INIT;
@@ -332,10 +357,16 @@ static void vphp_unlock_monitor(void) { pthread_mutex_unlock(&g_monitor_lock); }
  *
  * # What is done instead
  *
- * PHP's own timer is never armed -- the disarm is in `vphp_disarm_php_timer()`, the
- * `VPHP_INI_DEFAULTS` seed and the per-request INI write -- so no thread can cancel
- * another thread's deadline. Instead each engine thread records a deadline, and one
- * monitor thread raises PHP's own interrupt on the owning thread when it passes.
+ * On **Linux and FreeBSD** PHP has a per-thread timer, so none of that applies and the shim
+ * uses it: `vphp_arm_deadline` arms PHP's timer on the lane thread, `vphp_arm_php_timer`
+ * mirrors the request's budget into the (per-thread) `max_execution_time` entry, and no
+ * monitor exists.
+ *
+ * On **macOS and Windows**, where PHP's timer is process-wide, PHP's own timer is never
+ * armed -- the disarm is in `vphp_disarm_php_timer()`, the `VPHP_INI_DEFAULTS` seed and the
+ * per-request INI write -- so no thread can cancel another thread's deadline. Instead each
+ * engine thread records a deadline, and one monitor thread raises PHP's own interrupt on
+ * the owning thread when it passes.
  *
  * Raising it by storing into another thread's executor globals is not invented
  * here: it is what PHP's own Windows implementation does. `tq_timer_cb` in
@@ -345,25 +376,24 @@ static void vphp_unlock_monitor(void) { pthread_mutex_unlock(&g_monitor_lock); }
  * `PG(last_error_message)` is byte-for-byte what a native timeout produces and
  * the bailout lands inside this file's guards.
  *
- * The cost is one thread per process and a mutex taken only when a deadline is
+ * The monitor costs one thread per process and a mutex taken only when a deadline is
  * armed or disarmed — never on the path of a request without a deadline.
  */
+#ifdef VPHP_DEADLINE_MONITOR  /* ZTS on a platform without PHP's per-thread POSIX timer */
+
 #define VPHP_MAX_ENGINE_THREADS 256
 
-/* **The deadline machinery exists because ZTS makes PHP's own timer unusable, and it is
- * compiled out entirely for an NTS engine.** Under ZTS each request runs on its own thread,
- * so a per-request deadline has to be delivered to *that* thread: `zend_set_timeout()` is
- * per-thread on Linux/FreeBSD and process-wide (`setitimer`) everywhere else, and a
- * process-wide timer cannot describe concurrent requests. Hence a monitor thread and a slot
- * per lane.
+/* **The monitor exists only where PHP's own timer cannot express a per-request deadline.**
+ * Under ZTS each request runs on its own thread, so a per-request deadline has to be
+ * delivered to *that* thread: `zend_set_timeout()` is per-thread when PHP was built with
+ * `ZEND_MAX_EXECUTION_TIMERS` (Linux/FreeBSD, `VPHP_PHP_PER_THREAD_TIMER`) and process-wide
+ * (`setitimer`) everywhere else, and a process-wide timer cannot describe concurrent
+ * requests. So where the platform gives PHP no per-thread timer, the shim keeps a monitor
+ * thread and a slot per lane instead (see the request-timeouts note above).
  *
- * Under NTS there is exactly one interpreter and one thread, so a process-wide timer is not a
- * limitation — it is precisely the right mechanism, and PHP's own is used instead (see
- * `vphp_arm_deadline`). Compiling the monitor out has two benefits: no extra thread per
- * process, and no slot table whose `eg` pointers would have to survive a `fork()`.
- *
- * The type and table stay declared under both models because `fork()` shares nothing but the
- * address space and a reader should not have to know which build they are reading. */
+ * Where PHP does have per-thread timers, and under NTS (one interpreter on one thread, so
+ * PHP's timer is exactly right), the monitor is compiled out entirely: no extra thread per
+ * process, and no slot table whose `eg` pointers would have to survive a `fork()`. */
 typedef struct {
     /* The thread's executor globals, captured at attach. NULL for a free slot. */
     zend_executor_globals *eg;
@@ -371,14 +401,6 @@ typedef struct {
     zend_long deadline_ms;
 } vphp_deadline_slot;
 
-#ifndef ZTS
-/* One slot, never used: an NTS engine arms PHP's own timer. Kept so the rest of this file can
- * name the same symbols under both models rather than growing a second set of #ifdefs at every
- * call site. */
-static int vphp_nts_deadline_slot = -1;   /* always -1: no slot under NTS */
-#endif
-
-#ifdef ZTS
 /* Guarded by g_engine_lock. A fixed table bounded by VPHP_MAX_ENGINE_THREADS is
  * enough because an engine thread is a lane, and a pool larger than that is not a
  * deployment this shim serves. Overflow is refused at attach rather than silently
@@ -394,7 +416,6 @@ static int g_monitor_live;              /* a thread exists and has not been join
 static HANDLE g_monitor_thread;
 #else
 static pthread_t g_monitor_thread;
-#endif
 #endif
 
 #if defined(_WIN32)
@@ -423,8 +444,6 @@ static zend_long vphp_now_ms(void) {
     return (zend_long)ts.tv_sec * 1000 + (zend_long)(ts.tv_nsec / 1000000);
 }
 #endif  /* _WIN32 */
-
-#ifdef ZTS
 
 /* Sleep until `wake_at` or until any deadline is published. A spurious wakeup costs
  * one extra pass over the table, which is why the loop condition is the clock rather
@@ -480,18 +499,6 @@ static void vphp_deadline_poke(void) {
 #endif
     vphp_unlock_engine();
 }
-
-#else   /* !ZTS */
-
-/* Nothing to wait for and nothing to poke: an NTS engine has one thread and arms PHP's own
- * timer, so no monitor exists. The two functions the rest of the file calls are kept, so a
- * deadline on an NTS build is a `zend_set_timeout()` rather than a special case at each call
- * site. */
-#define vphp_deadline_poke()   ((void)0)
-
-#endif  /* ZTS */
-
-#ifdef ZTS
 
 /* The monitor: the nearest deadline, then interrupt every thread whose deadline has
  * passed. Repeats until nothing is armed. */
@@ -617,8 +624,38 @@ static void vphp_stop_monitor_locked(void) {
     g_monitor_live = 0;
 }
 
-#endif  /* ZTS */
+#else  /* !VPHP_DEADLINE_MONITOR */
 
+/* **The monitor's bookkeeping, when the monitor is compiled out.** Either PHP was built with
+ * per-thread POSIX timers (`VPHP_PHP_PER_THREAD_TIMER`), in which case `vphp_arm_deadline`
+ * arms PHP's own timer on the lane thread, or this is an NTS engine, where one interpreter on
+ * one thread makes PHP's process-wide timer exact. The call sites name the same symbols under
+ * both models, so no other function in this file has to know which mechanism is compiled in.
+ *
+ * Under ZTS `vphp_deadline_register` succeeds: every lane's deadline lives in PHP's own
+ * per-thread timer, so there are no slots to hand out. Under NTS it still refuses, which is
+ * what turns `Engine::attach()` on a second thread into an error rather than the silent
+ * corruption described at the top of this file. `g_deadline_slot` stays declared so the
+ * checks in `vphp_thread_attach` compile unchanged. */
+ZEND_TLS int g_deadline_slot = -1;
+
+#define vphp_deadline_poke()   ((void)0)
+
+static int vphp_deadline_register(void) {
+#ifdef ZTS
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+static void vphp_deadline_unregister(void) {}
+
+static void vphp_deadline_release_all(void) {}
+
+#endif  /* VPHP_DEADLINE_MONITOR */
+
+#ifdef VPHP_DEADLINE_MONITOR
 /* Take this thread's slot. Called from vphp_thread_attach(), after ts_resource() so
  * that the globals pointer is this thread's own copy. Returns 0 on success.
  *
@@ -742,20 +779,23 @@ static void vphp_deadline_release_all(void) {
 #endif
 }
 
+#endif  /* VPHP_DEADLINE_MONITOR */
+
 /* Neutralise PHP's own execution timer on this thread.
  *
- * Every path that leaves this shim must have PHP's process-wide timer disarmed, because the
- * deadline is enforced by the monitor instead (see the request-timeouts note). `zend_unset_timeout()`
- * is safe to call when nothing is armed -- it checks `EG(timeout_seconds)` and returns.
+ * **Only the monitor build needs this**, and only because its enforcement is not PHP's timer:
+ * the monitor raises the deadline by writing into the owning thread's executor globals, so
+ * PHP's own timer must be kept out of the way or a neighbour's `setitimer` (one per process on
+ * macOS) would cancel or misdeliver a deadline. `zend_unset_timeout()` is safe to call when
+ * nothing is armed -- it checks `EG(timeout_seconds)` and returns.
  *
- * Why this is needed at all: `php_request_startup()` and `php_execute_script()` both arm the timer
- * from `INI_INT("max_execution_time")`. Seeding the directive with 0 makes those arms zero-length,
- * but a host's own `php.ini` may carry a non-zero value, and the INI handler re-arms on any
- * modification. So the shim disarms rather than merely not arming.
+ * Why the disarm exists at all: `php_request_startup()` and `php_execute_script()` arm the
+ * timer from `INI_INT("max_execution_time")`. Seeding the directive with 0 makes those arms
+ * zero-length, but a host's own `php.ini` may carry a non-zero value, and the INI handler
+ * re-arms on any modification. So the shim disarms rather than merely not arming.
  *
- * **Under NTS this is not called for a deadline, and that is the whole difference.** One
- * interpreter on one thread means PHP's process-wide timer *is* per-request, so
- * `vphp_arm_deadline` arms it below instead of routing through the monitor. */
+ * On the per-thread-timer and NTS builds PHP's timer *is* the enforcement, and this is never
+ * called. */
 static void vphp_disarm_php_timer(void) {
     zend_try {
         zend_unset_timeout();
@@ -763,20 +803,86 @@ static void vphp_disarm_php_timer(void) {
     EG(timeout_seconds) = 0;
 }
 
+/* Whether this thread has already had the timer's signal handler installed by an arm. The
+ * disposition is process-wide and nothing in PHP or this shim removes it, but the signal mask
+ * is per-thread, so the first `zend_set_timeout(..., 1)` on each thread is what unblocks it.
+ * `php_request_startup()` already does that for every request on the lane threads; a lane that
+ * only ever runs the worker loop arms its own. */
+ZEND_TLS int vphp_timer_signals_installed;
+
+/* Put `seconds` (0 = no limit) on PHP's own timer, on this thread. `reset_signals` is 1 only
+ * where the handler is not yet known to be installed on this thread, which saves an
+ * rt_sigaction + rt_sigprocmask pair on every arm after the first -- the pair ePHPm's own arm
+ * skips for the same reason. */
+static void vphp_arm_php_timer_now(zend_long seconds) {
+    if (seconds <= 0) {
+        vphp_disarm_php_timer();
+        return;
+    }
+    bool reset_signals = (vphp_timer_signals_installed == 0);
+    zend_try {
+        zend_set_timeout(seconds, reset_signals);
+    } zend_end_try();
+    vphp_timer_signals_installed = 1;
+}
+
+/* Arm PHP's own per-thread execution timer (`VPHP_PHP_PER_THREAD_TIMER`), and mirror the
+ * enforced limit into the `max_execution_time` INI entry so `ini_get('max_execution_time')`
+ * reports the budget this request is actually running under rather than the 0 the embed SAPI
+ * leaves behind.
+ *
+ * **The hot path is one `timer_settime`.** Writing the INI entry is skipped when it already
+ * reads `secs` -- in worker mode it does on every iteration after the first, in per-request
+ * mode `zend_ini_deactivate()` has restored it, so it is rewritten only when needed. When the
+ * entry is written, `OnUpdateTimeout` (main/main.c) calls `zend_unset_timeout()` then
+ * `zend_set_timeout(secs, 0)`, a complete arm; that is why `EG(timeout_seconds)` is checked
+ * afterwards to see whether a second, direct arm is needed. `secs == 0` (no deadline) is
+ * written as `"0"` for the same reason: worker mode's reset leaves the previous request's
+ * value in the entry, and a host's own php.ini may carry a non-zero one, so without the write
+ * `ini_get()` would report a budget that is not being enforced. This mirrors ePHPm's own
+ * `ephpm_arm_exec_timer()`.
+ *
+ * **No lock is needed on the INI write.** Under ZTS `EG(ini_directives)` is a per-thread copy
+ * (`zend_copy_ini_directives()` runs for each thread from TSRM's new-thread handler) and
+ * `EG(modified_ini_directives)` is per-thread too, so two lanes altering the same directive
+ * touch separate hash tables. */
+static void vphp_arm_php_timer(zend_long seconds) {
+    zend_long secs = seconds > 0 ? seconds : 0;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%ld", (long)secs);
+    bool armed = false;
+    if (n > 0 && (size_t)n < sizeof(buf)) {
+        zend_ini_entry *entry = zend_hash_str_find_ptr(
+            EG(ini_directives), ZEND_STRL("max_execution_time"));
+        bool ini_current = entry && entry->value
+            && zend_string_equals_cstr(entry->value, buf, (size_t)n);
+        if (!ini_current) {
+            zend_try {
+                zend_string *key = zend_string_init(ZEND_STRL("max_execution_time"), 0);
+                zend_result rc = zend_alter_ini_entry_chars(
+                    key, buf, (size_t)n, ZEND_INI_USER, ZEND_INI_STAGE_RUNTIME);
+                zend_string_release(key);
+                armed = rc == SUCCESS && EG(timeout_seconds) == secs;
+            } zend_end_try();
+        }
+    }
+    if (!armed) {
+        vphp_arm_php_timer_now(secs);
+    }
+}
+
 /* Arm, re-arm, or (seconds == 0) disarm this thread's deadline.
  *
- * **Two implementations, because the mechanism follows the threading model.**
+ * Under ZTS with a monitor (macOS/Windows, `VPHP_DEADLINE_MONITOR`) this records a deadline
+ * the monitor delivers, because PHP's own timer is process-wide (`setitimer`) and a
+ * neighbouring request finishing could cancel this one's. See the note above the slot table.
  *
- * Under ZTS this records a deadline the monitor delivers: PHP's own timers are process-wide
- * on some platforms and per-thread on others, so a neighbouring request finishing could
- * cancel this one's deadline. See the note above the slot table.
- *
- * Under NTS there is one interpreter on one thread, so PHP's own timer is exactly right and
- * is used directly. That also means a deadline fires with PHP's own message, its own
- * `zend_timeout()` and its own bailout, with no monitor thread to start and no slot to keep.
- * This is the one place an NTS build is *simpler* rather than merely permitted. */
+ * Under NTS, and under ZTS where PHP has per-thread POSIX timers (`VPHP_PHP_PER_THREAD_TIMER`),
+ * PHP's own timer is exactly right -- one interpreter on one thread, or one POSIX timer per
+ * lane thread -- and is armed directly. A deadline then fires with PHP's own message, its own
+ * `zend_timeout()` and its own bailout, with no monitor thread to start and no slot to keep. */
 static void vphp_arm_deadline(zend_long seconds) {
-#ifdef ZTS
+#ifdef VPHP_DEADLINE_MONITOR
     if (g_deadline_slot < 0) {
         return;
     }
@@ -788,17 +894,11 @@ static void vphp_arm_deadline(zend_long seconds) {
         vphp_deadline_poke();
     }
 #else
-    /* `zend_set_timeout` and `zend_unset_timeout` are only declared by the engine when it
-     * was built with timer support, so the calls are guarded the way PHP's own callers
-     * guard them. Without the feature there is no deadline to arm, which the host reports
-     * as a missing capability rather than as a working timeout. */
-    if (seconds > 0) {
-        zend_try {
-            zend_set_timeout(seconds, 1);
-        } zend_end_try();
-    } else {
-        vphp_disarm_php_timer();
-    }
+    /* `VPHP_PHP_PER_THREAD_TIMER` (ZTS on Linux/FreeBSD) and NTS both use PHP's own timer:
+     * on the first the timer is per-thread, on the second there is only one thread, and
+     * `vphp_arm_php_timer` covers both -- it writes the INI entry only when needed and lets
+     * its `OnUpdateTimeout` do the arm, falling back to a direct `zend_set_timeout`. */
+    vphp_arm_php_timer(seconds);
 #endif
 }
 
@@ -852,7 +952,8 @@ static const char *const VPHP_INI_DEFAULTS =
 * that loads it and writes its own line still overrides this, because the defaults come
 * first. */
 "opcache.enable_cli=1\n"
-    /* **PHP's own execution timer must never be armed, so this starts at 0.**
+    /* **On the monitor build (ZTS on macOS/Windows) PHP's own execution timer must never be
+     * armed, so this starts at 0.**
      *
      * `vphp_request_begin` writes `max_execution_time` per request to publish the request's
      * deadline, and PHP's INI handler for that directive (`OnUpdateTimeout` in `main/main.c`)
@@ -862,13 +963,18 @@ static const char *const VPHP_INI_DEFAULTS =
      * arm *zero seconds*, which `zend_set_timeout_ex` treats as "no timer". The deadline itself
      * is enforced by the monitor thread, per thread. See the request-timeouts note.
      *
-     * **Consequence, stated rather than discovered: a host's `max_execution_time` in its own
-     * php.ini no longer limits anything.** A deadline is a property of a *request* (the
-     * `Request::timeout` field), not of the engine, because a shared directive cannot describe
-     * concurrent requests -- on macOS the last writer would set everybody's deadline. So the
-     * directive is deliberately inert and the request field is the only way to set a budget.
-     * This default is first, so a host that writes its own line still overrides it, and the shim
-     * disarms whatever that armed; the observable effect is the same either way. */
+     * On the per-thread-timer build (ZTS on Linux/FreeBSD) the directive is the enforced budget:
+     * `vphp_request_begin` writes the request's seconds into it, PHP's own `OnUpdateTimeout` arms
+     * the per-thread timer from it, and `ini_get('max_execution_time')` reports it. There the
+     * seed value 0 is just the pre-request state.
+     *
+     * **A host's `max_execution_time` in its own php.ini never limits anything**, whichever build
+     * this is: `vphp_request_begin` overwrites the directive from `Request::timeout` (or 0), and
+     * on the monitor build the shim disarms whatever the host's value armed. A deadline is a
+     * property of a *request*, not of the engine -- a shared directive cannot describe concurrent
+     * requests, and on macOS the last writer would set everybody's deadline. So the request field
+     * is the only way to set a budget. This default is first, so a host that writes its own line
+     * still overrides it, with the observable effect above. */
     "max_execution_time=0\n";
 
 /* Filled at the end of a successful start; see its definition. Declared here
@@ -2415,40 +2521,31 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
     SG(headers_sent) = 0;
     SG(request_info).no_headers = 0;
 
-    /* Arm this thread's deadline, and make sure PHP's own timer is not. See the
-     * request-timeouts note above the monitor: PHP's zend_set_timeout() is per-thread on
-     * Linux but process-wide on macOS, where it is setitimer, so a neighbouring request
-     * finishing would cancel this one's deadline. The INI write below is NOT per-thread
-     * either: zend_alter_ini_entry_chars() mutates the engine's shared ini_directives
-     * hash, and two threads doing it at once corrupt it -- measured as a SIGSEGV with
-     * four concurrent requests. The mutex serialises only this write, and only for
-     * requests that carry a deadline.
+    /* Arm this thread's deadline. Two mechanisms, chosen once at compile time (see the note
+     * above the deadline machinery):
      *
-     * Under NTS the same write is correct *and* necessary: `php_request_startup()` already
-     * ran above, so the INI value it read was whatever the host configured, and the directive
-     * has to describe *this* request's budget before `zend_set_timeout()` is called. */
+     *   - `VPHP_DEADLINE_MONITOR` (ZTS on macOS/Windows): the deadline is recorded for the
+     *     monitor, and PHP's own timer is kept off -- the INI directive is written as 0 (it is
+     *     a shared table on those platforms, so the request's own value would describe every
+     *     lane) and then whatever a host ini or the handler armed is cleared.
+     *   - otherwise (ZTS with PHP's per-thread POSIX timer on Linux/FreeBSD, or NTS):
+     *     `vphp_arm_deadline` arms PHP's own timer, mirroring the request's budget into the
+     *     (per-thread under ZTS) `max_execution_time` entry so `ini_get()` reports what is
+     *     enforced. */
+#ifdef VPHP_DEADLINE_MONITOR
     if (info->timeout_seconds > 0) {
-#ifdef ZTS
-        /* Keeps the shared directive inert; the monitor enforces the real budget. */
         static const char zero[] = "0";
-        const char *value = zero;
-#else
-        char value[32];
-        snprintf(value, sizeof(value), "%ld", (long)info->timeout_seconds);
-#endif
         vphp_lock_ini();
         zend_try {
             zend_string *key = zend_string_init(ZEND_STRL("max_execution_time"), 0);
-            zend_alter_ini_entry_chars(key, value, strlen(value),
+            zend_alter_ini_entry_chars(key, zero, sizeof(zero) - 1,
                                        ZEND_INI_USER, ZEND_INI_STAGE_RUNTIME);
             zend_string_release(key);
         } zend_end_try();
         vphp_unlock_ini();
-        /* Under ZTS the INI write above arms a zero-length timer through `OnUpdateTimeout`, and a
-         * host whose own ini said something else would have armed a real one: clear it, then arm
-         * the deadline the monitor enforces. Under NTS the write above is the real budget and
-         * `vphp_arm_deadline` arms it directly, because one interpreter means PHP's own
-         * process-wide timer describes exactly one request. */
+        /* The write above arms a zero-length timer through `OnUpdateTimeout`, and a host whose
+         * own ini said something else would have armed a real one: clear it, then arm the
+         * deadline the monitor enforces. */
         vphp_disarm_php_timer();
         vphp_arm_deadline(info->timeout_seconds);
     } else {
@@ -2456,6 +2553,9 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
          * arrive here. */
         vphp_disarm_php_timer();
     }
+#else
+    vphp_arm_deadline(info->timeout_seconds);
+#endif
 
     return VPHP_OK;
 }
@@ -2498,13 +2598,14 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
  * Returns a vphp_outcome value.
  */
 static int run_script(const char *filename) {
-    /* **ZTS only, and the `#ifdef` is load-bearing rather than tidy.** This clears PHP's timer so a
-     * ZTS lane cannot be given a neighbour's deadline; the shim's monitor owns the budget instead.
-     * Under NTS the budget *is* PHP's timer — `vphp_request_begin` armed it from the request's own
-     * `max_execution_time`, and disarming here would silently remove the only deadline an NTS
-     * request has. Measured: with the disarm unconditional, `while (true) { }` under a one-second
-     * budget ran forever and the suite hung rather than failing. */
-#ifdef ZTS
+    /* **Monitor builds only, and the `#ifdef` is load-bearing rather than tidy.** On those,
+     * PHP's timer must stay off because the shim's monitor owns the budget (a neighbour's
+     * `setitimer` would otherwise cancel or misdeliver it). Where PHP has per-thread timers,
+     * and under NTS, the budget *is* PHP's timer -- which `vphp_request_begin` armed from the
+     * request's own `max_execution_time` -- and disarming here would silently remove the only
+     * deadline the request has. Measured: with the disarm unconditional, `while (true) { }`
+     * under a one-second budget ran forever and the suite hung rather than failing. */
+#ifdef VPHP_DEADLINE_MONITOR
     vphp_disarm_php_timer();
 #endif
     /* php_execute_script() chdirs to the primary script's directory and
@@ -3391,11 +3492,11 @@ static PHP_FUNCTION(volucer_worker_take_request) {
     SG(headers_sent) = 0;
 
     /* Arm this thread's deadline for THIS request only. A request with no deadline
-     * leaves it disarmed, matching max_execution_time=0. See the request-timeouts note
-     * above the monitor for why this is not zend_set_timeout(). */
-    if (g_worker_timeout_seconds > 0) {
-        vphp_arm_deadline(g_worker_timeout_seconds);
-    }
+     * leaves it disarmed, matching max_execution_time=0. On the monitor build this records
+     * a deadline for the monitor rather than arming PHP's timer; on the per-thread-timer and
+     * NTS builds it arms PHP's own timer and mirrors the value into the INI entry. Passing 0
+     * (no deadline) disarms whatever a previous request left armed. */
+    vphp_arm_deadline(g_worker_timeout_seconds);
 
     object_init_ex(return_value, vphp_envelope_ce);
     zend_update_property_long(vphp_envelope_ce, Z_OBJ_P(return_value),

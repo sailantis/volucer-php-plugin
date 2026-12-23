@@ -183,8 +183,10 @@ pub enum Outcome {
     ///
     /// The deadline comes from [`Request::timeout`], not from `max_execution_time` in a `php.ini` —
     /// see that field for why a shared directive cannot express it. The fatal PHP reports is
-    /// nonetheless the ordinary `Maximum execution time of N seconds exceeded`, because the shim
-    /// raises PHP's own interrupt rather than unwinding the script from outside.
+    /// nonetheless the ordinary `Maximum execution time of N seconds exceeded`: on a
+    /// per-thread-timer build (ZTS on Linux/FreeBSD, or NTS) the shim arms PHP's own timer, and on
+    /// the macOS/Windows ZTS build it raises PHP's own interrupt — either way PHP itself reports
+    /// the timeout, rather than the shim unwinding the script from outside.
     Timeout,
 }
 
@@ -1952,8 +1954,11 @@ pub struct Request<'a> {
     /// directive is inert here: on macOS PHP implements it with `setitimer`, which is process-wide,
     /// so a shared value cannot describe concurrent requests — the last request to write it would
     /// decide every lane's deadline. The shim therefore enforces the deadline per thread from this
-    /// field, and a `php.ini` line alone does not limit anything. See the shim's
-    /// `vphp_request_begin` and the request-timeouts note beside it.
+    /// field, and a `php.ini` line alone does not limit anything. On the per-thread-timer build
+    /// (ZTS on Linux/FreeBSD, or NTS) the shim arms PHP's own timer from this field and mirrors the
+    /// value into `max_execution_time` so `ini_get()` reports it; on the macOS/Windows ZTS build a
+    /// monitor thread delivers it. See the shim's `vphp_request_begin` and the request-timeouts
+    /// note beside it.
     pub timeout: Option<u64>,
 }
 

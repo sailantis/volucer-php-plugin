@@ -583,10 +583,29 @@ Two real reasons, and the second is the one that matters most:
   engine embedded in a process has a SAPI, so `$_FILES` behaves natively. NTS is what makes that
   available without building a ZTS engine first.
 
-One thing an NTS build gets *simpler* rather than harder: the per-request deadline. Under ZTS the
-shim needs a monitor thread and a slot per lane, because PHP's `setitimer` is process-wide on some
-platforms and cannot describe concurrent requests. With one interpreter on one thread a process-wide
-timer is exactly right, so `vphp_arm_deadline` arms PHP's own and the whole monitor is compiled out.
+One thing an NTS build gets *simpler* rather than harder: the per-request deadline. Where PHP has no
+per-thread POSIX timer (macOS/Windows ZTS) the shim needs a monitor thread and a slot per lane,
+because PHP's `setitimer` is process-wide and cannot describe concurrent requests. With one
+interpreter on one thread a process-wide timer is exactly right, so `vphp_arm_deadline` arms PHP's
+own and the whole monitor is compiled out — as it is for a **ZTS build on Linux/FreeBSD**, where
+`ZEND_MAX_EXECUTION_TIMERS` gives PHP one POSIX timer per lane thread.
+
+### The two deadline mechanisms
+
+Which one is compiled in follows from `php_config.h`, not from a platform name:
+
+| Build | Mechanism | Cost per request |
+|---|---|---|
+| ZTS, `ZEND_MAX_EXECUTION_TIMERS` (Linux/FreeBSD) | PHP's own per-thread POSIX timer; `vphp_arm_php_timer` mirrors the budget into the per-thread `max_execution_time` entry | one `timer_settime` (+ an INI write only when the value changed) |
+| ZTS, no per-thread timer (macOS/Windows) | shim monitor thread + a slot per lane | one mutex + one condvar broadcast |
+| NTS | PHP's own timer; one interpreter on one thread | one `timer_settime` |
+
+On the per-thread-timer build, `vphp_arm_deadline` arms PHP's timer directly and the whole
+monitor — thread, slot table, engine lock — is compiled out (`VPHP_DEADLINE_MONITOR` is not
+defined). That is ePHPm's mechanism, and it is why a ZTS build on Linux now matches ePHPm's
+timeout arming cost rather than paying the monitor's. On the macOS/Windows build the monitor is
+still the only way to express a per-request budget (see the macOS section below) and keeps
+PHP's timer off via `vphp_disarm_php_timer()`.
 
 ### Building an NTS SDK
 
@@ -940,18 +959,31 @@ Measured with a ~200-line reproducer against the public embed API, no shim invol
 | Linux | `A: timed out after 1000 ms (asked for 1 s)`, 3/3 runs |
 | macOS | never fires; the outer patience alarm kills it, 3/3 runs |
 
-The consequence here was `tests/engine.rs` spinning for seventeen minutes at 99.8% CPU. The shim
-therefore never arms PHP's timer. `VPHP_INI_DEFAULTS` seeds `max_execution_time=0`, the per-request
-INI write uses `0` as well (writing the request's own value would publish it to the whole shared INI
-table), `vphp_disarm_php_timer()` clears whatever a host's `php.ini` armed, and one monitor thread
-raises the deadline as PHP's own interrupt on the owning thread — storing into that thread's executor
+The consequence here was `tests/engine.rs` spinning for seventeen minutes at 99.8% CPU. **On the
+macOS/Windows ZTS build** (the `VPHP_DEADLINE_MONITOR` path) the shim therefore never arms PHP's
+timer. `VPHP_INI_DEFAULTS` seeds `max_execution_time=0`, the per-request INI write uses `0` as well
+(writing the request's own value would publish it to the whole shared INI table),
+`vphp_disarm_php_timer()` clears whatever a host's `php.ini` armed, and one monitor thread raises
+the deadline as PHP's own interrupt on the owning thread — storing into that thread's executor
 globals, which is what PHP's Windows `tq_timer_cb` does. The fatal message, the bailout and
 `PG(last_error_message)` are unchanged, because the interrupt still reaches `zend_timeout()` in
 `Zend/zend_execute_API.c`.
 
-Two tests in `tests/engine.rs` pin it, and both were sabotage-verified by restoring
+**On Linux/FreeBSD ZTS there is no defect to work around**: PHP has the per-thread timer
+(`ZEND_MAX_EXECUTION_TIMERS`), the shim arms it directly, and the monitor is compiled out. So the
+shim's two branches are selected by `php_config.h`, not by a platform name: `VPHP_PHP_PER_THREAD_TIMER`
+where PHP's timer is per-thread, `VPHP_DEADLINE_MONITOR` where it is not. That is also what closes
+the ~1k-rps gap to ePHPm on `/items-fast` — ePHPm has the per-thread timer on the same Linux build,
+and the monitor branch was paying a global INI lock, an INI write, a deadline slot and a condvar
+broadcast on every request that carried a `Request::timeout`.
+
+Two tests in `tests/engine.rs` pin the macOS defect, and both were sabotage-verified by restoring
 `zend_set_timeout()`: `a_deadline_fires_while_other_requests_are_running` and
-`a_timeout_is_delivered_only_to_the_request_that_armed_it`.
+`a_timeout_is_delivered_only_to_the_request_that_armed_it`. Two more pin the per-thread-timer path:
+`a_request_reports_the_deadline_it_is_running_under` (the budget shows in
+`ini_get('max_execution_time')` and `set_time_limit()` still overrides it) and
+`the_php_timer_is_disarmed_at_the_end_of_a_request` (a deadline fires, the next request does not
+inherit it, and userland `set_time_limit(1)` still fires).
 
 **The monitor thread's lifetime is the engine's, not the process's.** It is joinable and is stopped
 when the last lane unregisters (or the engine stops), because a host may unload the module — the
@@ -1223,10 +1255,32 @@ the cost on the Volucer path either: 0.19 µs of user CPU per request.
 
 ### One contribution this module does make
 
-Arming the per-request deadline costs ~3%: 38.5k with `request_timeout_ms` against 39.1k without, at
-c=128. Arming it writes a process-global INI entry under a mutex — `zend_alter_ini_entry_chars`
-mutates the shared `ini_directives` hash, and two threads doing it concurrently corrupt it, measured
-as a `SIGSEGV` — plus a `zend_set_timeout`. Small and real.
+Arming the per-request deadline used to cost ~3%: 38.5k with `request_timeout_ms` against 39.1k
+without, at c=128 — the shim was writing a shared INI entry under a mutex (`g_ini_lock`), then
+disarming PHP's timer and poking the monitor. On the Linux/FreeBSD ZTS build (PHP's per-thread
+POSIX timer) it is now one `timer_settime`: the INI entry is only written when the value changed,
+and the monitor is compiled out. The deadline is still arming PHP's timer and the budget is still
+enforced; only the mechanism changed. The macOS/Windows monitor path keeps the old cost.
+
+Measured on `volucer-embedded-per-request` (12 lanes, `request_timeout = "30s"`), `/items-fast` c=128:
+
+| build | rps |
+|---|---:|
+| before (monitor: INI lock + INI write + monitor poke every request) | 12.10k |
+| after (PHP's per-thread timer; INI written only when the value changed) | 12.72k |
+| no deadline at all (`request_timeout` under 1 s, which truncates to 0) | 12.73k |
+
+### Bind the shared engine's own calls to itself
+
+`scripts/build-php-sdk.sh` links a `shared` Unix build with `-Wl,-Bsymbolic-functions`. An embed
+engine built with `--enable-embed=shared` is a PIC DSO, and without that every intra-engine call to
+a PHP symbol still goes through the PLT, where a host or a loaded extension could interpose it.
+`execute_ex` alone had 157 PLT calls (`_emalloc`, `_efree`, `zend_hash_find_known_hash`,
+`rc_dtor_func`, …); binding them locally took that to 1 and moved `/echo` 46.6k -> 50.2k,
+`/items-fast` 12.1k -> 12.4k, `/t.php` 101k -> 105k rps. A statically linked engine (ePHPm, php-fpm)
+has no PLT to pay for, which is the reason its loop was faster on the same engine sources. The flag
+is passed as `LDFLAGS`, not `EXTRA_LDFLAGS`: the latter carries `-avoid-version`, which is what gives
+`libphp.so` its SONAME, and overriding it renames the library to `libphp.so.0`.
 
 ### SQLite memory statistics, off
 
