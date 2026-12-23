@@ -1228,6 +1228,35 @@ c=128. Arming it writes a process-global INI entry under a mutex — `zend_alter
 mutates the shared `ini_directives` hash, and two threads doing it concurrently corrupt it, measured
 as a `SIGSEGV` — plus a `zend_set_timeout`. Small and real.
 
+### SQLite memory statistics, off
+
+The shim calls `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0)` before `php_module_startup()`
+(`vphp_tune_sqlite` in `volucer_php.c`; the outcome is `Engine::sqlite_memstatus_result`). `pdo_sqlite`
+runs on an SQLite built with its stock `SQLITE_DEFAULT_MEMSTATUS=1`, so every `sqlite3_malloc()`/
+`sqlite3_free()` takes one process-wide mutex (`SQLITE_MUTEX_STATIC_MEM`) to update the memory
+statistics. Under php-fpm or the NTS prefork arm each worker is a process and that mutex is never
+contended; in one ZTS process every lane shares it and a query that allocates a few hundred times
+serialises on it.
+
+Measured on this module's `embedded_language` arm, 12 lanes, one SQLite-backed page (`/items-fast`):
+
+| | rps @c=384 |
+|---|---:|
+| `volucer-embedded-per-request` (statistics on, before this) | 7,554 |
+| `volucer-embedded-per-request` (statistics off) | 12,200 |
+| `volucer-embedded-prefork-per-request` (NTS, a process per worker) | 12,126 |
+| ePHPm `per_request` (turns them off in its own wrapper) | 13,027 |
+
+The `/echo` route, which touches no SQLite, was unchanged by the setting (48k either way), which is
+what makes it a SQLite matter rather than a request-path one. The call only works before SQLite
+initializes — it returns `SQLITE_MISUSE` afterwards — so it is made once, before any `MINIT`; a
+second engine start in the same process keeps the earlier success. Nothing PHP exposes reads the
+statistics (`sqlite3_memory_used()` would report 0 and `sqlite3_soft_heap_limit64()` would stop
+being enforced; neither extension calls them). It is compiled only into a build whose engine has
+SQLite inside it; the Windows shared builds load `pdo_sqlite.dll` with its own SQLite, where the
+tuning does not apply and `sqlite_memstatus_result` stays `-1`. `sqlite_memory_statistics_are_disabled_at_startup`
+in `tests/engine.rs` pins the effect.
+
 ### What is left
 
 What remains on this path is one thread hand-off (the lane) and the answer being rendered into a CGI

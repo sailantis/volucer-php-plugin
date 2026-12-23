@@ -1080,6 +1080,76 @@ static int build_effective_ini(void) {
     return 0;
 }
 
+/* ---------------------------------------------- SQLite memory statistics, off
+ *
+ * **`pdo_sqlite` and `ext/sqlite3` run on an SQLite built with its stock default
+ * `SQLITE_DEFAULT_MEMSTATUS=1`, so every `sqlite3_malloc()`/`sqlite3_free()` takes one
+ * process-wide mutex (`SQLITE_MUTEX_STATIC_MEM`) to update the memory statistics.** Under
+ * php-fpm or prefork each worker is a process and the mutex is never contended; here every
+ * PHP lane thread in the process shares it, and a query that allocates a few hundred times
+ * serialises on it. Measured on the ZTS arm, 12 lanes, one SQLite-backed page: 7,554 rps
+ * with the statistics on and 12,200 with them off — where the NTS prefork arm (a process per
+ * worker) ran 12,126 and ePHPm, which switches the same statistics off in its own wrapper,
+ * 13,027.
+ *
+ * `SQLITE_CONFIG_MEMSTATUS = 0` turns the bookkeeping off. Nothing PHP exposes reads it:
+ * `sqlite3_memory_used()`/`sqlite3_memory_highwater()` would report 0 and
+ * `sqlite3_soft_heap_limit64()` would stop being enforced, and neither extension calls them.
+ * `sqlite3_config()` only works before the library initializes (it returns `SQLITE_MISUSE`
+ * afterwards), which happens lazily on the first `sqlite3_open*()`. Engine startup, before
+ * `php_module_startup()`, is the earliest point every entry point passes through and the
+ * process has not opened a SQLite handle yet: nothing in the shim, the host, or PHP's
+ * `MINIT`s touches SQLite before then (neither extension calls `sqlite3_initialize()` in its
+ * `MINIT`; `sqlite3_threadsafe()` and `sqlite3_libversion()` do not initialize either).
+ *
+ * **`dlsym(RTLD_DEFAULT, ...)`, not a linked call.** The loadable module does not link SQLite
+ * at all — `libphp.so` does, and the host `dlopen`s the module with `RTLD_GLOBAL`, which puts
+ * the engine's `libsqlite3.so.0` in the global symbol scope. Linking `-lsqlite3` here would
+ * add a second dependency on whatever that resolves to on the build machine, which could be
+ * a different library from the one `pdo_sqlite` actually runs on.
+ *
+ * **Only where SQLite is part of the engine.** On the Windows shared builds `pdo_sqlite` and
+ * `sqlite3` are DLLs loaded through `extension=`, each linking its own SQLite, so there is
+ * nothing in this process to tune when the engine starts; the tuning is compiled out there
+ * and the outcome stays -1.
+ *
+ * `HAVE_SQLITE3_CLOSE_V2` is `pdo_sqlite`'s own configure probe of the library it linked
+ * (`ext/pdo_sqlite/config.m4`), so it says "SQLite is compiled into this engine" without
+ * depending on the optional `ext/sqlite3` extension, whose define is `HAVE_SQLITE3`. */
+#if !defined(_WIN32) && defined(HAVE_SQLITE3_CLOSE_V2) \
+    && !defined(COMPILE_DL_PDO_SQLITE) && !defined(COMPILE_DL_SQLITE3)
+#  define VPHP_TUNE_SQLITE 1
+#endif
+
+/* `SQLITE_CONFIG_MEMSTATUS` from sqlite3.h: stable ABI, 9 since SQLite 3.6. Written out
+ * because the SDK ships the library without sqlite3.h. */
+#define VPHP_SQLITE_CONFIG_MEMSTATUS 9
+
+/* Result of the `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0)` call made before module
+ * startup: 0 (`SQLITE_OK`) when the statistics were turned off, a positive SQLite error code
+ * when the call was refused (21 = `SQLITE_MISUSE`: SQLite was initialized first), -1 when it
+ * has not run or this build has no SQLite inside the engine. */
+static int g_sqlite_memstatus_rc = -1;
+
+static void vphp_tune_sqlite(void) {
+#ifdef VPHP_TUNE_SQLITE
+    if (g_sqlite_memstatus_rc == 0) {
+        /* Already off for this process. SQLite is never shut down while the process lives, so a
+         * second engine start in the same process (tests/restart.rs does exactly that) would be
+         * refused with SQLITE_MISUSE although the setting still holds. */
+        return;
+    }
+    typedef int (*vphp_sqlite3_config)(int, ...);
+    /* POSIX sanctions the cast through the `dlsym` result rather than a union. */
+    vphp_sqlite3_config config =
+        (vphp_sqlite3_config)dlsym(RTLD_DEFAULT, "sqlite3_config");
+    if (!config) {
+        return;
+    }
+    g_sqlite_memstatus_rc = config(VPHP_SQLITE_CONFIG_MEMSTATUS, 0);
+#endif
+}
+
 /* Record one line PHP produced outside a request, and forward it to the sink.
  *
  * Allocation is `malloc`/`realloc` rather than the engine's allocator on
@@ -1643,6 +1713,10 @@ VPHP_API int vphp_module_api(void) {
     return ZEND_MODULE_API_NO;
 }
 
+VPHP_API int vphp_sqlite_memstatus_result(void) {
+    return g_sqlite_memstatus_rc;
+}
+
 /*
  * The startup sequence, in the order the engine requires it:
  *
@@ -1776,6 +1850,12 @@ static int engine_start_locked(void) {
      * zend_try is safe once the engine is up, and every later use in this file --
      * the warm-up request below, request setup, shutdown -- is after zend_startup()
      * has allocated the offset. */
+
+    /* Before any MINIT runs: pdo_sqlite/sqlite3 are built into the engine and would
+     * otherwise initialize SQLite on the first open, after which the tunable is gone.
+     * See vphp_tune_sqlite(). */
+    vphp_tune_sqlite();
+
     zend_result rc = php_module_startup(&g_sapi_module, &vphp_worker_module_entry);
 
     if (rc != SUCCESS) {
@@ -1845,6 +1925,16 @@ static int engine_start_locked(void) {
 #endif
            (unsigned)g_module_count,
            g_module_count == 1 ? "" : "s");
+#ifdef VPHP_TUNE_SQLITE
+    /* Only when the call was made and failed: on success the line is no news, and a
+     * diagnostic that fires on a working configuration is one an operator learns to ignore
+     * (the same rule the lifecycle log follows). 21 is SQLITE_MISUSE -- something had
+     * initialized SQLite before this start. */
+    if (g_sqlite_memstatus_rc > 0) {
+        report("could not disable SQLite memory statistics (sqlite3_config returned %d)",
+               g_sqlite_memstatus_rc);
+    }
+#endif
     if (g_missing_len > 0) {
         /* One line per declared-and-absent extension, so the report is greppable
          * rather than a sentence to parse. */

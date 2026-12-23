@@ -320,6 +320,8 @@ mod ffi {
         pub fn is_thread_safe() -> c_int;
         #[link_name = "vphp_module_api"]
         pub fn module_api() -> c_int;
+        #[link_name = "vphp_sqlite_memstatus_result"]
+        pub fn sqlite_memstatus_result() -> c_int;
         #[link_name = "vphp_last_error"]
         pub fn last_error() -> *const c_char;
         #[link_name = "vphp_set_log_sink"]
@@ -398,6 +400,9 @@ mod stub {
     }
     pub extern "C" fn module_api() -> c_int {
         0
+    }
+    pub extern "C" fn sqlite_memstatus_result() -> c_int {
+        -1
     }
     pub extern "C" fn set_log_sink(_sink: Option<extern "C" fn(*const c_char, usize)>) {}
     pub extern "C" fn set_ini_entries(_ini: *const c_char) -> c_int {
@@ -501,6 +506,7 @@ mod shim {
         engine_stop(),
         is_thread_safe() -> c_int,
         module_api() -> c_int,
+        sqlite_memstatus_result() -> c_int,
         set_log_sink(sink: Option<extern "C" fn(*const c_char, usize)>),
         set_ini_entries(ini: *const c_char) -> c_int,
         ini_set(name: *const c_char, value: *const c_char, stage: c_int) -> c_int,
@@ -933,6 +939,23 @@ impl Engine {
     #[must_use]
     pub fn module_api() -> i32 {
         shim::module_api()
+    }
+
+    /// Outcome of the SQLite tuning done during [`Engine::start`]: `sqlite3_config(SQLITE_CONFIG_MEMSTATUS,
+    /// 0)`, which removes the process-wide allocator mutex SQLite otherwise takes on every
+    /// allocation (see `vphp_tune_sqlite` in `shim/volucer_php.c`).
+    ///
+    /// `0` = memory statistics are off; a positive SQLite error code = the call was refused (`21`
+    /// = `SQLITE_MISUSE`: SQLite was initialized before engine startup); `-1` = no engine has
+    /// started yet, or this build has no SQLite inside the engine (always `-1` in stub mode, and on
+    /// Windows where `pdo_sqlite.dll` links its own SQLite).
+    ///
+    /// Off, not merely untested: with the statistics on, every `sqlite3_malloc()` takes
+    /// `SQLITE_MUTEX_STATIC_MEM`, so ZTS lanes in one process serialise on it — measured on a
+    /// SQLite-backed page, 7,554 rps against 12,200 with them off at 12 lanes.
+    #[must_use]
+    pub fn sqlite_memstatus_result() -> i32 {
+        shim::sqlite_memstatus_result()
     }
 
     /// Route PHP's error-log lines to `sink`.

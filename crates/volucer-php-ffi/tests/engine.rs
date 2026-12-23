@@ -936,3 +936,91 @@ echo json_encode([
         response.log
     );
 }
+
+/// SQLite's process-wide allocator mutex is switched off at engine startup.
+///
+/// **Why this matters on ZTS, measured.** `pdo_sqlite` runs on an SQLite built with its stock
+/// `SQLITE_DEFAULT_MEMSTATUS=1`, so every `sqlite3_malloc()`/`sqlite3_free()` takes
+/// `SQLITE_MUTEX_STATIC_MEM` to update the memory statistics. Under php-fpm or the NTS prefork arm
+/// each worker is a process and that mutex is never contended; in this process every lane shares it.
+/// Measured on a SQLite-backed page, 12 lanes: 7,554 rps with the statistics on (the shim's first
+/// build never turned them off), 12,200 with them off — against 12,126 for the NTS prefork arm and
+/// 13,027 for ePHPm, which turns them off in its own wrapper. Turning them off is the same call
+/// ePHPm makes: `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0)`.
+///
+/// **The call only works before SQLite initializes**, and the engine does not exist here at build
+/// time, so the assertion is on the effect rather than on the call: with the statistics off,
+/// `sqlite3_memory_used()` stays 0 even with a connection open; with them on, opening one makes it
+/// non-zero (61,528 measured for `:memory:`). `sqlite3_memory_used()` is the same symbol
+/// `pdo_sqlite` resolves.
+///
+/// The symbol-level check is Linux-only because it needs SQLite linked into this test binary: the
+/// Linux builds link `-lsqlite3` (and `libphp.so` needs `libsqlite3.so.0`), while the Windows
+/// engine's `pdo_sqlite.dll` links its own `libsqlite3.dll` that this binary never imports.
+#[test]
+#[allow(unsafe_code)]
+fn sqlite_memory_statistics_are_disabled_at_startup() {
+    let Some(response) = run(
+        "sqlite-memstatus",
+        r#"<?php
+$db = new PDO('sqlite::memory:');
+echo $db->query('SELECT 1')->fetchColumn() === 1 ? 'ok' : 'no';
+"#,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        response.outcome,
+        Outcome::Ok,
+        "pdo_sqlite must be usable: {}",
+        response.log
+    );
+    assert_eq!(response.body, b"ok", "{}", response.log);
+
+    let rc = Engine::sqlite_memstatus_result();
+    if cfg!(windows) {
+        // `pdo_sqlite.dll` links its own SQLite, so there is nothing in the engine to tune and the
+        // tuning is compiled out.
+        assert_eq!(
+            rc, -1,
+            "the Windows engine has no bundled SQLite, so the tuning must not claim to have run"
+        );
+        return;
+    }
+    // 0 = off, 21 = SQLITE_MISUSE (SQLite was initialized before engine startup).
+    assert_eq!(
+        rc, 0,
+        "sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0) must succeed before module startup \
+         (21 = SQLITE_MISUSE: SQLite was initialized first; -1 = never ran or no SQLite in this \
+         build)"
+    );
+
+    if cfg!(target_os = "linux") {
+        // The effect, not the call: 0 with the statistics off, non-zero with them on. These are the
+        // same sqlite3_* symbols pdo_sqlite resolves (the engine's libsqlite3, pulled into this
+        // binary through libphp).
+        unsafe extern "C" {
+            fn sqlite3_open(
+                filename: *const std::ffi::c_char,
+                db: *mut *mut std::ffi::c_void,
+            ) -> i32;
+            fn sqlite3_close(db: *mut std::ffi::c_void) -> i32;
+            fn sqlite3_memory_used() -> i64;
+        }
+        let mut db = std::ptr::null_mut();
+        // SAFETY: plain SQLite C API calls on a private in-memory database; the handle is closed
+        // before returning and never shared.
+        let (open_rc, used) = unsafe {
+            let rc = sqlite3_open(c":memory:".as_ptr(), &raw mut db);
+            let used = sqlite3_memory_used();
+            sqlite3_close(db);
+            (rc, used)
+        };
+        assert_eq!(open_rc, 0, "sqlite3_open(:memory:)");
+        assert_eq!(
+            used, 0,
+            "SQLite memory statistics are still being tracked; every allocation on every lane takes \
+             one process-wide mutex"
+        );
+    }
+}

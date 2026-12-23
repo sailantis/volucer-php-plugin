@@ -129,6 +129,19 @@ VPHP_API int vphp_is_thread_safe(void);
  * 8.5.x). Extensions must match it exactly. */
 VPHP_API int vphp_module_api(void);
 
+/* Outcome of the SQLite tuning done during engine startup:
+ * `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0)`, which removes the process-wide
+ * mutex SQLite otherwise takes on every allocation (see `vphp_tune_sqlite` in
+ * volucer_php.c).
+ *
+ * `0` = memory statistics are off; a positive SQLite error code = the call was
+ * refused (`21` = `SQLITE_MISUSE`: SQLite was initialized before engine startup);
+ * `-1` = no engine has started yet, or this build has no SQLite inside the engine
+ * (Windows, where `pdo_sqlite.dll` links its own).
+ *
+ * Read-only; safe to call at any time. */
+VPHP_API int vphp_sqlite_memstatus_result(void);
+
 /* Why the last vphp_engine_start() failed, or "" when it succeeded. */
 VPHP_API const char *vphp_last_error(void);
 
