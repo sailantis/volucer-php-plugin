@@ -51,6 +51,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # **macOS is not here.** The macOS packages are built by `build-macos` below, one job per
+        # architecture. A second macOS platform entry here would double the macOS job count past the
+        # plan's ceiling of 5 concurrent macOS jobs (see that job's comment).
         platform:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -58,22 +61,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-          # **The label must name the architecture the build produces**, because nothing here passes
-          # `--target`: `cargo build --release --lib` builds for the host, and only the archive's
-          # *name* comes from `matrix.platform.target`. A mismatched label therefore ships a binary
-          # under another platform's name with no error anywhere.
-          #
-          # The names are not symmetric and this was wrong before: GitHub's `macos-latest` and
-          # `macos-26` are the **arm64** images, and the Intel ones are `macos-15-intel` and
-          # `macos-26-intel`. `macos-26-arm64` is not a label at all, so those jobs waited for a
-          # runner that would never exist while `macos-26` (arm64) built an aarch64 binary and named
-          # it `...-x86_64-apple-darwin.tar.gz`. Volucer's own release pairs `macos-latest` with
-          # `aarch64-apple-darwin` and `macos-15-intel` with `x86_64-apple-darwin` for the same
-          # reason, and both run.
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
         flavour: [zts, nts]
         php: ["8.5.14", "8.3.38"]
     runs-on: ${{ matrix.platform.os }}
@@ -95,17 +82,8 @@ jobs:
             libxml2-dev libsqlite3-dev libonig-dev libzip-dev libpng-dev \
             libssl-dev libcurl4-openssl-dev pkg-config gcc g++ make
 
-      - name: Install a macOS package provider for the PHP build dependencies
-        if: runner.os == 'macOS'
-        # Homebrew is what the GitHub macOS runners ship; no bottles are published for x86_64 on
-        # Homebrew 7 (Intel is Tier 3), so `brew install` builds from source there. That is slower
-        # and is why this step asks for no `--quiet` suppression of progress.
-        run: |
-          set -euo pipefail
-          brew install oniguruma openssl@3 sqlite zlib pkgconf
-
-      - name: Build the shared embed SDK (Linux and macOS)
-        if: runner.os != 'Windows'
+      - name: Build the shared embed SDK
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/php-src"
@@ -182,8 +160,8 @@ jobs:
         env:
           PHP_VERSION: ${{ matrix.php }}
 
-      - name: Archive the package (Linux and macOS)
-        if: runner.os != 'Windows'
+      - name: Archive the package
+        if: runner.os == 'Linux'
         shell: bash
         env:
           TARGET: ${{ matrix.platform.target }}
@@ -193,13 +171,7 @@ jobs:
           set -euo pipefail
           name="volucer-php-${PHP_VERSION}-${FLAVOUR}-${TARGET}"
           tar -czf "${name}.tar.gz" -C out "php-${PHP_VERSION}-${FLAVOUR}"
-          # `sha256sum` is GNU; macOS ships `shasum -a 256` and no `sha256sum`. Both write the
-          # same `<hex>  <file>` line, which the Linux verify job checks with `sha256sum -c`.
-          if command -v sha256sum >/dev/null; then
-            sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
-          else
-            shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
-          fi
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
           echo "ARCHIVE_NAME=${name}.tar.gz" >> "$GITHUB_ENV"
 
       - name: Archive the package (Windows)
@@ -232,9 +204,122 @@ jobs:
             ${{ env.ARCHIVE_NAME }}.sha256
           if-no-files-found: error
 
+  build-macos:
+    # **One job per macOS architecture, not one per (architecture, flavour, php).** The workflow used
+    # to put both macOS platforms in the `build` matrix above, which made 8 macOS jobs for the 4
+    # (flavour, php) pairs × 2 architectures. The Free plan allows **5 concurrent macOS jobs**, so a
+    # release started with 8 queued: some waited for runner capacity until GitHub cancelled them,
+    # and the release job (`needs: build`) then skipped, so nothing published until the run was
+    # re-run with `--failed` 2–3 times. The `build` matrix above carries only Linux and Windows,
+    # which have no such ceiling, and this job does the four macOS combinations for its
+    # architecture one after another: 2 macOS jobs instead of 8, always under the limit, with no
+    # serialisation of the other platforms and no loss of parallelism (arm64 and Intel still run
+    # side by side).
+    #
+    # Nothing here passes `--target`: `cargo build --release --lib` builds for the host, and only
+    # the archive's *name* comes from `matrix.target`. So the runner label has to name the
+    # architecture the build produces — and the names are not symmetric. GitHub's `macos-latest`
+    # and `macos-26` are the **arm64** images; the Intel ones are `macos-15-intel` and
+    # `macos-26-intel`; `macos-26-arm64` is not a label at all. That mismatch shipped once: the
+    # `macos-26` (arm64) job built an aarch64 binary under `...-x86_64-apple-darwin.tar.gz` while
+    # the `macos-26-arm64` jobs waited forever for a runner that does not exist. Volucer's own
+    # release pairs the same way, and both of its jobs run.
+    name: Package macOS (${{ matrix.target }}, zts+nts, php 8.5.14+8.3.38)
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    # Four packages per job, and the Intel one compiles Homebrew's dependencies and each engine
+    # from source (there are no x86_64 bottles on Homebrew 7): one package measured 18–28 min there,
+    # so the 90-minute limit `build` uses would cut this job off partway through the third.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-${{ matrix.target }}
+
+      - name: Install a macOS package provider for the PHP build dependencies
+        # Homebrew is what the GitHub macOS runners ship; no bottles are published for x86_64 on
+        # Homebrew 7 (Intel is Tier 3), so `brew install` builds from source there. That is slower
+        # and is why this step asks for no `--quiet` suppression of progress. Once, not per package:
+        # it is the longest single step of the job and the only one the four combinations share.
+        run: |
+          set -euo pipefail
+          brew install oniguruma openssl@3 sqlite zlib pkgconf
+
+      - name: Build, package and checksum the four combinations
+        # A loop rather than four matrix entries, for the job-count reason in the header. Each
+        # (flavour, php) pair is its own PHP build — ZTS and NTS are different ABIs and 8.3 and 8.5
+        # different engines — so the four SDKs are built here exactly as the `build` job builds one
+        # of each. `PHP_SDK_PATH` is exported per iteration: both `volucer-php-ffi` and
+        # `volucer-php-module` declare `rerun-if-env-changed=PHP_SDK_PATH`, so cargo relinks the
+        # module against the new engine instead of reusing the previous one.
+        run: |
+          set -euo pipefail
+          for php in 8.5.14 8.3.38; do
+            tarball="$RUNNER_TEMP/php-${php}.tar.gz"
+            src="$RUNNER_TEMP/php-src-${php}"
+            mkdir -p "$src"
+            curl -fsSL "https://www.php.net/distributions/php-${php}.tar.gz" -o "$tarball"
+            tar xzf "$tarball" -C "$src" --strip-components=1
+            for flavour in zts nts; do
+              # A copy per combination: `configure` writes its results into the source tree, and
+              # configure's output for ZTS and for NTS cannot share one tree.
+              work="$RUNNER_TEMP/work-${php}-${flavour}"
+              sdk="$RUNNER_TEMP/php-sdk/${php}-${flavour}"
+              rm -rf "$work" "$sdk"
+              cp -a "$src" "$work"
+              ./scripts/build-php-sdk.sh "$work" "$sdk" shared "$flavour"
+              export PHP_SDK_PATH="$sdk"
+
+              cargo build -p volucer-php-module --release --lib
+              out="out/php-${php}-${flavour}"
+              if [ "$flavour" = "nts" ]; then
+                # The host is the artifact an NTS engine may back; compiled with `serve` because
+                # `--serve` (fork-per-connection) needs `fork()`.
+                cargo build -p volucer-php-ffi --release --features host,serve --bin volucer-php-host
+                cargo run -p volucer-php-module --release --example package -- \
+                  "$out" --threading "$flavour" --host "target/release/volucer-php-host"
+              else
+                cargo run -p volucer-php-module --release --example package -- \
+                  "$out" --threading "$flavour"
+              fi
+
+              name="volucer-php-${php}-${flavour}-${{ matrix.target }}"
+              tar -czf "${name}.tar.gz" -C out "php-${php}-${flavour}"
+              # macOS ships `shasum -a 256` and no `sha256sum`. Both write the same
+              # `<hex>  <file>` line, which the Linux verify job checks with `sha256sum -c`.
+              shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
+
+              # The tree and the SDK are only needed for their own combination; the Intel runner's
+              # disk is the one budget this loop could exhaust.
+              rm -rf "$work" "$sdk"
+            done
+            rm -rf "$src" "$tarball"
+          done
+
+      - uses: actions/upload-artifact@v7
+        # One artifact per architecture, named for it, carrying that job's four archives and their
+        # checksums. `release` downloads every artifact with `merge-multiple: true`, so the `files:`
+        # glob there sees the same flat set of names it always did.
+        with:
+          name: macos-${{ matrix.target }}
+          path: |
+            volucer-php-*.tar.gz
+            volucer-php-*.tar.gz.sha256
+          if-no-files-found: error
+
   release:
     name: Create the draft release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
