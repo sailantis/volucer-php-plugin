@@ -120,8 +120,8 @@ struct VmIdentity {
 
 #[repr(C)]
 struct VmConfig {
-    ini: *const c_char,
-    ini_len: usize,
+    config: *const c_char,
+    config_len: usize,
     log: Option<extern "C" fn(*const c_char, usize)>,
 }
 
@@ -349,8 +349,8 @@ fn run() -> Result<(), String> {
 
     let ini_c = CString::new(ini).map_err(|_| "ini contains a NUL".to_string())?;
     let config = VmConfig {
-        ini: ini_c.as_ptr(),
-        ini_len: ini_c.as_bytes().len(),
+        config: ini_c.as_ptr(),
+        config_len: ini_c.as_bytes().len(),
         log: Some(log_sink),
     };
 

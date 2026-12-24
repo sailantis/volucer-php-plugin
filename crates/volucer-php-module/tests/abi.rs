@@ -102,8 +102,8 @@ struct VmIdentity {
 
 #[repr(C)]
 struct VmConfig {
-    ini: *const c_char,
-    ini_len: usize,
+    config: *const c_char,
+    config_len: usize,
     log: Option<extern "C" fn(*const c_char, usize)>,
 }
 

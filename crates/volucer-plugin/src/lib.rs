@@ -31,10 +31,6 @@ pub use volucer_module::discovery::{
 };
 pub use volucer_module::{Capability, Manifest, ManifestError, SUPPORTED_ABI};
 
-pub mod install;
-
-pub use install::{install, verify_sums, write_sums, InstallError, Installed, SUMS_NAME};
-
 /// Whether a package provides a loadable module, and where its manifest says it is.
 ///
 /// A one-call answer to the question a packaging script actually asks, which would otherwise be

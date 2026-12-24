@@ -2,11 +2,10 @@ name: Release
 
 # A plugin release is a set of installable packages: one directory per PHP version, target and
 # threading model, each a `plugin.toml`, the module, the engine beside it, and (for NTS) the host
-# executable, with `SUMS` covering the lot. `volucer-plugin install verify` checks a package without
-# a PHP engine, and `volucer-plugin install install` installs it atomically — that is the shape an
-# operator unpacks.
+# executable, with `SUMS` covering the lot. `volucer plugin verify` checks a package without a PHP
+# engine and `volucer plugin install` installs it atomically; both ship in the Volucer binary.
 #
-# The tag is the Volucer release the plugin pins (`v0.10.0-rc.3`), so the two names cannot drift:
+# The tag is the Volucer release the plugin pins (`v0.10.0-rc.5`), so the two names cannot drift:
 # a tag that does not match the `volucer-module` pin in `Cargo.toml` fails before anything is built.
 #
 # **Why GitHub Releases rather than OBS.** OBS is the distribution channel for Volucer itself, but
@@ -364,9 +363,11 @@ jobs:
           ls -la
           sha256sum -c ./*.sha256
 
-      # `volucer-plugin install verify` is the same check an operator runs: every file in `SUMS`,
-      # nothing unlisted, `plugin.toml` present. The package step already ran `verify` against the
-      # module; this is what proves the *published* archive is that package.
+      # `volucer plugin verify` is the same check an operator can run: every file in `SUMS`, nothing
+      # unlisted, `plugin.toml` present. The
+      # package step already ran `verify` against the module; this proves the *published* archive
+      # is that package. The binary comes from the Volucer release this plugin pins, installed into a
+      # scratch directory so the check runs the same CLI an operator would.
       #
       # Each archive is unpacked into its own directory: the ZTS and NTS packages from the two Linux
       # targets all unpack to `php-<version>-<flavour>`, so a shared directory would silently
@@ -386,8 +387,17 @@ jobs:
             mkdir -p "unpacked/${name}"
             unzip -q "$f" -d "unpacked/${name}"
           done
+          # From the dependency line, not the first `tag =` in the file: the comment above it
+          # names `v0.9.0` as history.
+          tag="$(grep -m1 '^volucer-module = ' Cargo.toml | sed 's/.*tag = "\([^"]*\)".*/\1/')"
+          curl -fsSL "https://github.com/sailantis/volucer/releases/download/${tag}/install.sh" \
+            -o "${RUNNER_TEMP}/install-volucer.sh"
+          VOLUCER_VERSION="${tag}" \
+            VOLUCER_INSTALL_DIR="${RUNNER_TEMP}/volucer" \
+            VOLUCER_MODIFY_PATH=0 \
+            sh "${RUNNER_TEMP}/install-volucer.sh"
           for d in unpacked/*/php-*; do
-            cargo run -q -p volucer-plugin --example install -- verify "$d"
+            "${RUNNER_TEMP}/volucer/volucer" plugin verify "$d"
           done
 
       - name: The packages say what they were built for

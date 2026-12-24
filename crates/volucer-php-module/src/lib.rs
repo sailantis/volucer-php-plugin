@@ -175,8 +175,8 @@ impl VmOwned {
 /// What `vm_start` needs.
 #[repr(C)]
 pub struct VmConfig {
-    pub ini: *const c_char,
-    pub ini_len: usize,
+    pub config: *const c_char,
+    pub config_len: usize,
     pub log: Option<extern "C" fn(*const c_char, usize)>,
 }
 
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn vm_identity(out: *mut VmIdentity) -> c_int {
 ///
 /// # Safety
 ///
-/// `config` must be NULL or point to a valid [`VmConfig`] whose `ini` pointer stays valid for the
+/// `config` must be NULL or point to a valid [`VmConfig`] whose `config` pointer stays valid for the
 /// duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn vm_start(config: *const VmConfig) -> c_int {
@@ -435,16 +435,16 @@ unsafe fn start_inner(config: *const VmConfig) -> c_int {
             // one that receives them.
             Engine::set_log_sink(forward_log);
         }
-        if !config.ini.is_null() && config.ini_len > 0 {
+        if !config.config.is_null() && config.config_len > 0 {
             // SAFETY: the caller promised this pointer is valid for the call.
-            let ini = match unsafe { str_at(config.ini, config.ini_len, "config.ini") } {
+            let ini = match unsafe { str_at(config.config, config.config_len, "config") } {
                 Ok(ini) => ini,
                 Err(message) => return fail(rc::ERR_BAD_ARGUMENT, &message),
             };
             if let Err(err) = Engine::set_ini_entries(ini) {
                 return fail(
                     rc::ERR_START_FAILED,
-                    &format!("php.ini entries were refused: {err}"),
+                    &format!("module configuration was refused: {err}"),
                 );
             }
         }

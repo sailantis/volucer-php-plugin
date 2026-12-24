@@ -48,11 +48,11 @@ fn run() -> Result<(), String> {
     let out = args
         .next()
         .map(PathBuf::from)
-        .ok_or_else(|| "usage: package <out-dir> [--module <path>] [--host <path>]".to_string())?;
+        .ok_or_else(|| "usage: package <out-dir> [--module <path>] [--host <path>] [--config-file <path>]".to_string())?;
     let mut module_override = None;
     let mut host_override = None;
     let mut threading_override = None;
-    let mut ini = None;
+    let mut config_file = None;
     let mut extension_dir = None;
     let mut engine_link = None;
     while let Some(arg) = args.next() {
@@ -72,8 +72,8 @@ fn run() -> Result<(), String> {
                     _ => return Err("--threading needs zts or nts".to_string()),
                 }
             }
-            Some("--ini") => {
-                ini = args.next().and_then(|v| v.to_str().map(str::to_string));
+            Some("--config-file" | "--ini") => {
+                config_file = args.next().and_then(|v| v.to_str().map(str::to_string));
             }
             Some("--extension-dir") => {
                 extension_dir = args.next().and_then(|v| v.to_str().map(str::to_string));
@@ -259,8 +259,8 @@ fn run() -> Result<(), String> {
     if let Some(host) = &host_name {
         optional.push_str(&format!("host = \"{host}\"\n"));
     }
-    if let Some(ini) = &ini {
-        optional.push_str(&format!("ini = \"{ini}\"\n"));
+    if let Some(config) = &config_file {
+        optional.push_str(&format!("config_file = \"{config}\"\n"));
     }
     if let Some(dir) = &extension_dir {
         optional.push_str(&format!("extension_dir = \"{dir}\"\n"));
@@ -318,7 +318,7 @@ capabilities = [{capabilities}]
     // 6. The checksum list, last, so it covers the manifest and every file written above. Written
     //    after verification because a `SUMS` file over a package that is already wrong is worse than
     //    none: it makes the wrong state look vouched for.
-    let sums = volucer_plugin::install::write_sums(&out)
+    let sums = volucer_module::install::write_sums(&out)
         .map_err(|err| format!("writing the checksum list: {err}"))?;
     let listed = std::fs::read_to_string(&sums)
         .map(|text| text.lines().count())

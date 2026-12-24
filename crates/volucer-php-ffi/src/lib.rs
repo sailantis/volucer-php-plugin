@@ -975,10 +975,31 @@ impl Engine {
     /// which runs inside module startup, so a later call has no effect. This is how a
     /// `PHP_INI_SYSTEM` directive such as `extension_dir` or `opcache.memory_consumption` is set.
     ///
+    /// The syntax is validated here, in the module that owns it: a directive line without `=` is
+    /// one PHP logs and ignores, so it would otherwise survive to production as tuning that never
+    /// applied.
+    ///
     /// # Errors
     ///
-    /// [`Error::BadString`] on an interior NUL, [`Error::Startup`] when the override is too large.
+    /// [`Error::BadString`] on an interior NUL, [`Error::Startup`] when a line is not `key=value`,
+    /// a comment or a section header, or when the override is too large.
     pub fn set_ini_entries(ini: &str) -> Result<(), Error> {
+        for (index, line) in ini.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with(';')
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                continue;
+            }
+            if !trimmed.contains('=') {
+                return Err(Error::Startup(format!(
+                    "configuration line {} is {trimmed:?}, which is not key=value or a comment; \
+                     PHP would log it and ignore it",
+                    index + 1
+                )));
+            }
+        }
         let ini = CString::new(ini).map_err(|_| Error::BadString("ini entries"))?;
         if shim::set_ini_entries(ini.as_ptr()) == 0 {
             Ok(())
@@ -2303,5 +2324,29 @@ mod tests {
             ..Request::default()
         };
         assert!(matches!(request.prepare(), Err(Error::BadString("uri"))));
+    }
+
+    #[test]
+    fn a_configuration_line_without_an_equals_sign_is_refused_before_the_engine_starts() {
+        // PHP logs a malformed directive and serves the request anyway, so the module has to refuse
+        // it itself: a tuning line that silently never applied is the failure this prevents.
+        let error = Engine::set_ini_entries("opcache.enable=1\nopcache.enabl\n")
+            .expect_err("a line with no `=` must be refused");
+        let message = error.to_string();
+        assert!(message.contains("not key=value"), "{message}");
+        assert!(message.contains("line 2"), "the refusal names the line: {message}");
+    }
+
+    #[test]
+    fn comments_sections_and_blank_lines_are_allowed_in_the_configuration() {
+        // The error names the bad line's position, which proves the comment, blank line and
+        // section header before it were skipped rather than refused.
+        let error = Engine::set_ini_entries("; comment\n\n[PHP]\nnot a directive\n")
+            .expect_err("the malformed line is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("line 4") && message.contains("not a directive"),
+            "the bad line is named and numbered after the skipped lines: {message}"
+        );
     }
 }

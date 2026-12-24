@@ -217,11 +217,13 @@ typedef void (*vm_log_sink)(const char *message, size_t len);
 
 /* What vm_start() needs. A NULL pointer means "all defaults". */
 typedef struct {
-    /* Extra php.ini lines, "key=value\n...". Applied before the engine starts,
-     * which is the only moment PHP_INI_SYSTEM directives such as extension_dir
-     * or opcache.memory_consumption can be set. NULL when there are none. */
-    const char *ini;
-    size_t ini_len;
+    /* Module-specific configuration text, passed through unchanged. The PHP
+     * module reads it as php.ini lines ("key=value\n..."). Applied before the
+     * engine starts, which is the only moment PHP_INI_SYSTEM directives such as
+     * extension_dir or opcache.memory_consumption can be set. NULL when there
+     * are none. */
+    const char *config;
+    size_t config_len;
     /* Installed before the engine starts, so module startup messages reach it.
      * NULL discards them. */
     vm_log_sink log;
