@@ -954,9 +954,10 @@ echo json_encode([
 /// non-zero (61,528 measured for `:memory:`). `sqlite3_memory_used()` is the same symbol
 /// `pdo_sqlite` resolves.
 ///
-/// The symbol-level check is Linux-only because it needs SQLite linked into this test binary: the
-/// Linux builds link `-lsqlite3` (and `libphp.so` needs `libsqlite3.so.0`), while the Windows
-/// engine's `pdo_sqlite.dll` links its own `libsqlite3.dll` that this binary never imports.
+/// The symbol-level check is Linux-only **and** only in a build that links an engine, because it
+/// needs SQLite linked into this test binary: the Linux engine builds link `-lsqlite3` (and
+/// `libphp.so` needs `libsqlite3.so.0`), while the Windows engine's `pdo_sqlite.dll` links its own
+/// `libsqlite3.dll` that this binary never imports, and a stub build links no engine at all.
 #[test]
 #[allow(unsafe_code)]
 fn sqlite_memory_statistics_are_disabled_at_startup() {
@@ -995,7 +996,10 @@ echo $db->query('SELECT 1')->fetchColumn() === 1 ? 'ok' : 'no';
          build)"
     );
 
-    if cfg!(target_os = "linux") {
+    // The symbols exist only where an engine is linked: a stub build has no `libphp` and therefore no
+    // `-lsqlite3`, so naming them there fails to link the test binary — and the test can never reach
+    // this point anyway.
+    if cfg!(all(target_os = "linux", php_linked)) {
         // The effect, not the call: 0 with the statistics off, non-zero with them on. These are the
         // same sqlite3_* symbols pdo_sqlite resolves (the engine's libsqlite3, pulled into this
         // binary through libphp).
