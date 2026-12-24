@@ -58,12 +58,22 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-          # `macos-26` is the Intel image and `macos-26-arm64` the Apple Silicon one (the runner
-          # readmes list `chromedriver-mac-x64` and `chromedriver-mac-arm64` respectively).
-          - os: macos-26
-            target: x86_64-apple-darwin
-          - os: macos-26-arm64
+          # **The label must name the architecture the build produces**, because nothing here passes
+          # `--target`: `cargo build --release --lib` builds for the host, and only the archive's
+          # *name* comes from `matrix.platform.target`. A mismatched label therefore ships a binary
+          # under another platform's name with no error anywhere.
+          #
+          # The names are not symmetric and this was wrong before: GitHub's `macos-latest` and
+          # `macos-26` are the **arm64** images, and the Intel ones are `macos-15-intel` and
+          # `macos-26-intel`. `macos-26-arm64` is not a label at all, so those jobs waited for a
+          # runner that would never exist while `macos-26` (arm64) built an aarch64 binary and named
+          # it `...-x86_64-apple-darwin.tar.gz`. Volucer's own release pairs `macos-latest` with
+          # `aarch64-apple-darwin` and `macos-15-intel` with `x86_64-apple-darwin` for the same
+          # reason, and both run.
+          - os: macos-latest
             target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
         flavour: [zts, nts]
         php: ["8.5.14", "8.3.38"]
     runs-on: ${{ matrix.platform.os }}
