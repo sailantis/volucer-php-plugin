@@ -225,6 +225,31 @@ fn link_engine(sdk: &Sdk) {
     // Static archive. libphp.a is one big archive with internal circular references between PHP's
     // own objects, so the whole archive is pulled in rather than searched once.
     println!("cargo::rustc-link-lib=static=php");
+    // **The archive is not the whole engine: a member nothing references is never linked, so its
+    // symbols are absent from the dynamic symbol table** and a shared extension that needs one
+    // fails to load. `-fno-plt` in the engine's own `CFLAGS` is what made that visible: without
+    // it, a call from `opcache.so` to an engine function is a PLT jump slot the loader may leave
+    // unresolved until the call, and it resolves lazily; with it, the same call goes through a
+    // `R_X86_64_GLOB_DAT` GOT entry, which `dlopen` must resolve *eagerly*. PHP 8.3's `opcache.so`
+    // references `Zend/zend_gdb.c` (`zend_gdb_register_code`, `zend_gdb_unregister_all`), nothing
+    // in the host reaches that file, so the member was dropped and the load failed with
+    // `undefined symbol: zend_gdb_unregister_all` -- after which the fork job's OPcache assertions
+    // failed as `Call to undefined function opcache_is_script_cached()`.
+    //
+    // `-u` names one symbol for the linker to treat as referenced, which pulls the member in and,
+    // with `--export-dynamic`, publishes it. Naming the member's entry point rather than the whole
+    // archive is deliberate: a whole-archive link of `libphp.a` would add every optional extension
+    // object (the pcre2 and lexbor members alone are ~7000 symbols) to every static host for a
+    // handful of symbols an extension can need. Only a **static** link has this problem; a shared
+    // engine exports all of itself by construction.
+    //
+    // **ELF only, because the trigger is.** `-fno-plt` is a GNU-ld spelling that
+    // `build-php-sdk.sh` applies only on non-Darwin, so a Darwin build keeps PHP's `-O2` and with it
+    // the lazy PLT resolution that never needed the symbol at `dlopen` time. Emitting `-u` there
+    // would be an untested guess at ld64's symbol spelling for a failure that cannot happen.
+    if !cfg!(target_os = "macos") {
+        println!("cargo::rustc-link-arg=-Wl,-u,zend_gdb_unregister_all");
+    }
     link_unix_system_libs();
 }
 

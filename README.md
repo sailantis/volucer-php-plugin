@@ -403,6 +403,26 @@ relocations: zero).
 
 Two more static-link facts:
 
+- **An unreferenced archive member is not linked, so its symbols are not exported.** The archive is
+  not the whole engine: `ld` pulls a member only to satisfy a reference, so `Zend/zend_gdb.o` — which
+  nothing in the host or in PHP's own objects reaches — was dropped from the binary and its symbols
+  were absent from the dynamic symbol table. It stayed hidden because `opcache.so` used to reach it
+  through a lazy PLT slot; once the engine was compiled with `-fno-plt` (see
+  `scripts/build-php-sdk.sh`), the same calls became `R_X86_64_GLOB_DAT` entries that `dlopen`
+  resolves **eagerly**, and loading OPcache failed outright:
+
+  ```
+  Failed loading .../lib/opcache.so: undefined symbol: zend_gdb_unregister_all
+  ```
+
+  which then reads as `Call to undefined function opcache_is_script_cached()` — a fork-per-connection
+  job whose OPcache assertions all fail at 500 with no hint of the cause. `build.rs` names
+  `zend_gdb_unregister_all` with `-Wl,-u`, which makes the linker treat it as referenced, pull the
+  member in, and (with `--export-dynamic`) publish it. `-u` is deliberately one symbol rather than
+  `--whole-archive`: whole-archiving `libphp.a` adds every unreferenced optional-extension object
+  (the pcre2 and lexbor members alone are ~7000 symbols) to every static host. Repro'd and fixed
+  against a from-scratch static NTS 8.3.38 SDK: the `serve` suite fails 5 tests without the flag and
+  passes all 11 with it, and the host then exports every non-libc symbol `opcache.so` needs.
 - **`libonig` is a runtime dependency.** Debian's `libonig-dev` ships only `libonig.so`, so
   `ext/mbstring/php_mbregex.o` leaves ~56 `onig_*` symbols unresolved statically. `build.rs` links
   `-lonig`, and the host needs `libonig.so.5` at run time. Everything else in this `--disable-all`
