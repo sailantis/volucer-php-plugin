@@ -180,10 +180,41 @@ else
     done
 fi
 
+# **Optimise the engine the way ePHPm's static build is compiled (`-O3 -fno-plt -fno-semantic-interposition`).**
+# PHP's `configure` defaults to `-g -O2`, and on GCC that leaves real per-request cost on the table:
+# measured on the benchmark rig, `/items-fast` (one PDO open, two queries, a Clarity template render)
+# 931 -> 900 µs CPU/request and `/echo` 224 -> 216 µs, with a pure `htmlspecialchars` loop going
+# 11.2 -> 8.0 ms (against ePHPm's own `-O3` engine at 8.2 ms). The gap was never in the host or the
+# lifecycle: `php_escape_html_entities_ex` in the `-O2` engine kept `get_next_char` out-of-line and
+# called `memcpy@plt` in its inner loop, while a `-O3` build inlines both. The two interposition
+# flags are the second half: `-O2` with them measured 915 µs (vs 931 default), `-O3` with them 900.
+# A statically linked engine (ePHPm) is compiled this way, and a shared engine that is not is
+# compared against a cheaper opponent.
+#
+# Both interposition flags are ELF/GCC spellings and are only meaningful for a PIC shared object;
+# Darwin keeps PHP's defaults. Other compilers keep them too, and a caller's own `CFLAGS` wins.
+#
+# Set before `configure` rather than passed to `make`: `configure` bakes the environment's `CFLAGS`
+# into the Makefile it generates, and a command-line assignment would not survive the
+# `CFLAGS = $(CFLAGS_CLEAN)` indirection the generated rules use.
+if [ "$(uname -s)" != "Darwin" ]; then
+    # The whole banner, captured rather than piped into `grep -q`: `grep` exits at its first match and
+    # the producer dies of SIGPIPE, which `set -o pipefail` turns into a failed test. GCC prints
+    # "Free Software Foundation" on its second line.
+    cc_banner=$("${CC:-cc}" --version 2>/dev/null || true)
+    case "$cc_banner" in
+        *"Free Software Foundation"*|*clang*|*Clang*)
+            : "${CFLAGS:=-O3 -fno-plt -fno-semantic-interposition}"
+            export CFLAGS
+            ;;
+    esac
+fi
+
 # `--disable-all` keeps the engine small and the build short; everything the host
 # needs to serve a request is enabled explicitly.
 cd "$SRC"
 echo "==> configuring ($THREADING, $MODE embed)"
+echo "    cflags:  ${CFLAGS:-<PHP configure default>}"
 # `--enable-zts` and `--disable-zts` are not two settings of one binary: they change the ABI every
 # extension is compiled against. Saying it explicitly, rather than relying on the configure
 # default, is what makes the pair nameable and the result assertable below.
@@ -258,6 +289,13 @@ make install INSTALL_ROOT="$DEST.stage" > "$DEST.install.log" 2>&1 \
     || { echo "install failed:"; tail -20 "$DEST.install.log"; exit 1; }
 cp -r "$DEST.stage/usr/local/include/php/." "$DEST/include/"
 cp "$DEST.stage/usr/local/lib/libphp."* "$DEST/lib/" 2>/dev/null || true
+# **The flags this engine was built with, written beside it.** A cached SDK is keyed by PHP
+# version alone (`ci.yml`/`php-engine.yml` reuse one until a file it needs is missing), so an
+# engine built by an older `build-php-sdk.sh` would otherwise be served forever: with PHP's
+# default `-g -O2` instead of the `-O3 -fno-plt -fno-semantic-interposition` above. The file is
+# the cache's proof that the optimisation is in the binary, and a build that left it at PHP's
+# default says so rather than pretending.
+printf '%s\n' "${CFLAGS:-<default>}" > "$DEST/build-cflags"
 # **OPcache is a shared extension on PHP 8.3 and 8.4** (`ext/opcache/config.m4` sets
 # `ext_shared=yes` unconditionally), so the engine does not contain it and it has to ship beside
 # the engine for the shim to load with `zend_extension=`. PHP 8.5 makes it builtin and produces no

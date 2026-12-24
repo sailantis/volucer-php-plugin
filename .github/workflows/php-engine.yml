@@ -75,8 +75,16 @@ jobs:
           case "$major_minor" in
             8.3|8.4) [ -f "$sdk/lib/opcache.so" ] || cached_opcache_ok=0 ;;
           esac
+          # Likewise a cached engine built before `build-php-sdk.sh` moved to
+          # `-O3 -fno-plt -fno-semantic-interposition`: the script now writes those flags to
+          # `libphp`'s companion `build-cflags`, and a cache without the `-O3` marker is rebuilt
+          # rather than serving PHP's `-g -O2` default forever.
+          cached_flags_ok=0
+          if [ -f "$sdk/build-cflags" ] && grep -q -- '-O3' "$sdk/build-cflags"; then
+            cached_flags_ok=1
+          fi
 
-          if [ "$cached_opcache_ok" = 1 ] && [ -f "$sdk/lib/libphp.so" ] && [ -f "$sdk/include/main/php_config.h" ]; then
+          if [ "$cached_opcache_ok" = 1 ] && [ "$cached_flags_ok" = 1 ] && [ -f "$sdk/lib/libphp.so" ] && [ -f "$sdk/include/main/php_config.h" ]; then
             echo "using the SDK already at $sdk"
           else
             src_root="${PHP_SRC_ROOT:-$HOME/php-src}"

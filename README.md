@@ -819,7 +819,11 @@ It runs on a self-hosted Linux runner labelled `php`, **only on `push` to `main`
 this repository is public, and a self-hosted runner reachable from a fork pull request would run
 untrusted code. Preparing a runner is three things — a Rust toolchain, the `-dev` packages
 `scripts/build-php-sdk.sh` checks for, and a shared ZTS embed SDK at `PHP_SDK_DIR/<version>` (built
-once from a source tree under `PHP_SRC_ROOT`, or passed in already built). The job exports
+once from a source tree under `PHP_SRC_ROOT`, or passed in already built). A cached SDK is reused
+only if it carries the `build-cflags` file the script writes beside the engine; one built before the
+script moved to `-O3 -fno-plt -fno-semantic-interposition` is rejected and rebuilt, because PHP's
+own `-g -O2` default leaves measurable per-request cost in the engine (see the comment at the
+`CFLAGS` block in the script). The job exports
 `LD_LIBRARY_PATH` to the SDK's `lib`: the host binary links the engine as a shared object with no
 rpath for it, so without that the suites die with `error while loading shared libraries: libphp.so`
 — exit 127, which reads like a missing test rather than a missing search path.
