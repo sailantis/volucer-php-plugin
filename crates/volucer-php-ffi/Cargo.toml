@@ -41,7 +41,7 @@ volucer-language-protocol = { workspace = true, optional = true }
 volucer-worker = { workspace = true, optional = true }
 
 [build-dependencies]
-volucer-php-sdk = { version = "0.1.0", path = "../volucer-php-sdk" }
+volucer-php-sdk = { version = "0.1.0-rc.1", path = "../volucer-php-sdk" }
 cc = "1"
 
 [dev-dependencies]

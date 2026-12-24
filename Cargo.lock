@@ -280,7 +280,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "volucer-language-protocol"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "crc32c",
  "serde",
@@ -290,8 +290,8 @@ dependencies = [
 
 [[package]]
 name = "volucer-module"
-version = "0.10.0-rc.4"
-source = "git+https://github.com/sailantis/volucer?tag=v0.10.0-rc.4#e1e716a127f7c26621f0d92cf5a2ce5cbc9f41ea"
+version = "0.10.0-rc.5"
+source = "git+https://github.com/sailantis/volucer?tag=v0.10.0-rc.5#d0b2314766a34d1f441bdb6ca052d6ec27fc3bd0"
 dependencies = [
  "libloading",
  "serde",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-php-ffi"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "cc",
  "serde",
@@ -314,19 +314,18 @@ dependencies = [
 
 [[package]]
 name = "volucer-php-module"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "cc",
  "libloading",
  "volucer-module",
  "volucer-php-ffi",
  "volucer-php-sdk",
- "volucer-plugin",
 ]
 
 [[package]]
 name = "volucer-php-sdk"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "thiserror",
  "windows-sys",
@@ -334,16 +333,15 @@ dependencies = [
 
 [[package]]
 name = "volucer-plugin"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
- "thiserror",
  "volucer-module",
 ]
 
 [[package]]
 name = "volucer-worker"
-version = "0.10.0-rc.4"
-source = "git+https://github.com/sailantis/volucer?tag=v0.10.0-rc.4#e1e716a127f7c26621f0d92cf5a2ce5cbc9f41ea"
+version = "0.10.0-rc.5"
+source = "git+https://github.com/sailantis/volucer?tag=v0.10.0-rc.5#d0b2314766a34d1f441bdb6ca052d6ec27fc3bd0"
 dependencies = [
  "crc32c",
  "serde",

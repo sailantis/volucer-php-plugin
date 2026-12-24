@@ -5,8 +5,9 @@ name: Release
 # executable, with `SUMS` covering the lot. `volucer plugin verify` checks a package without a PHP
 # engine and `volucer plugin install` installs it atomically; both ship in the Volucer binary.
 #
-# The tag is the Volucer release the plugin pins (`v0.10.0-rc.5`), so the two names cannot drift:
-# a tag that does not match the `volucer-module` pin in `Cargo.toml` fails before anything is built.
+# The tag is this plugin's own version (`v0.1.0-rc.1`), which must match the workspace version in
+# `Cargo.toml`. The Volucer release the plugin pins (`volucer-module`/`volucer-worker` `tag =`) is a
+# separate line: the plugin is released independently of Volucer.
 #
 # **Why GitHub Releases rather than OBS.** OBS is the distribution channel for Volucer itself, but
 # its build virtual machines have no network: they cannot download a PHP source tarball to build the
@@ -32,17 +33,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: The tag names the Volucer release this plugin pins
-        # A plugin built against one Volucer cannot load into another: the manifest ABI and the
-        # loader version are the host's, not a negotiation. So the tag is required to be the pin.
+      - name: The tag names this plugin's version
+        # The plugin is versioned and released independently of Volucer, so the tag has to match
+        # the workspace version the crates are built from. The Volucer pin is checked too: a tag
+        # whose pinned Volucer release does not exist cannot build in the verify job.
         run: |
           set -euo pipefail
-          if ! grep -q "tag = \"${GITHUB_REF_NAME}\"" Cargo.toml; then
-            echo "::error::${GITHUB_REF_NAME} is not the volucer-module pin in Cargo.toml"
-            echo "::error::the pin is: $(grep -m1 'tag = ' Cargo.toml)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version ${version}"
             exit 1
           fi
-          echo "${GITHUB_REF_NAME} matches the volucer-module pin"
+          if ! grep -q '^volucer-module = .*tag = "' Cargo.toml; then
+            echo "::error::Cargo.toml has no volucer-module pin"
+            exit 1
+          fi
+          echo "${GITHUB_REF_NAME} matches workspace version ${version}"
 
   build:
     name: Package (${{ matrix.platform.target }}, ${{ matrix.flavour }}, php ${{ matrix.php }})
@@ -332,7 +338,7 @@ jobs:
             volucer-php-*.zip
             volucer-php-*.sha256
           generate_release_notes: true
-          # A suffix means a pre-release (`v0.10.0-rc.3`), so it must not become `latest`.
+          # A suffix means a pre-release (`v0.1.0-rc.1`), so it must not become `latest`.
           prerelease: ${{ contains(github.ref_name, '-') }}
           # Draft until `publish`: the assets are not public until `verify` has checked what the
           # release actually carries.

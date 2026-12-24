@@ -2334,7 +2334,10 @@ mod tests {
             .expect_err("a line with no `=` must be refused");
         let message = error.to_string();
         assert!(message.contains("not key=value"), "{message}");
-        assert!(message.contains("line 2"), "the refusal names the line: {message}");
+        assert!(
+            message.contains("line 2"),
+            "the refusal names the line: {message}"
+        );
     }
 
     #[test]

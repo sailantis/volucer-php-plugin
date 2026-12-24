@@ -21,14 +21,14 @@ members = ["crates/*"]
 # `version.workspace = true`, so it inherits the workspace version, which is why the pin can name a
 # version at all. When Volucer releases past 0.9, this line moves with it.
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/sailantis/volucer-php-plugin"
 
 [workspace.dependencies]
-volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
+volucer-language-protocol = { version = "0.1.0-rc.1", path = "crates/volucer-language-protocol" }
 # The host-side ABI: the loader, the manifest and the package verifier. By tag — see the comment above
 # the workspace table for why, and for the two arrangements that did not work.
 volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.5" }
@@ -40,10 +40,10 @@ volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-
 # By tag for the same reason as `volucer-module`, and it is not on crates.io — the API answers 404 for
 # `volucer-worker`, so a version pin would resolve from nothing.
 volucer-worker = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.5" }
-volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
-volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
-volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }
-volucer-plugin = { version = "0.1.0", path = "crates/volucer-plugin" }
+volucer-php-ffi = { version = "0.1.0-rc.1", path = "crates/volucer-php-ffi" }
+volucer-php-module = { version = "0.1.0-rc.1", path = "crates/volucer-php-module" }
+volucer-php-sdk = { version = "0.1.0-rc.1", path = "crates/volucer-php-sdk" }
+volucer-plugin = { version = "0.1.0-rc.1", path = "crates/volucer-plugin" }
 crc32c = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -85,7 +85,7 @@ support.
 
 **`volucer-module` resolves by tag.** It lives in the Volucer repository, because a manifest and an
 ABI are promises the *host* enforces. `v0.9.0` was the first Volucer release that contained it; the
-workspace manifest currently pins `v0.10.0-rc.4`, which adds the deferred request lifecycle
+workspace manifest currently pins `v0.10.0-rc.5`, which adds the deferred request lifecycle
 (`VM_CAP_DEFERRED_FINISH`) the per-request path uses, on top of the manifest `threading` field and
 `probe_raw` the packaging example needs.
 

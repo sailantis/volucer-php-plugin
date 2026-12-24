@@ -45,10 +45,10 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
-    let out = args
-        .next()
-        .map(PathBuf::from)
-        .ok_or_else(|| "usage: package <out-dir> [--module <path>] [--host <path>] [--config-file <path>]".to_string())?;
+    let out = args.next().map(PathBuf::from).ok_or_else(|| {
+        "usage: package <out-dir> [--module <path>] [--host <path>] [--config-file <path>]"
+            .to_string()
+    })?;
     let mut module_override = None;
     let mut host_override = None;
     let mut threading_override = None;

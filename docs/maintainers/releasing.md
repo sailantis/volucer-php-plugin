@@ -8,8 +8,10 @@ A tag `v*` on this repository runs `.github/workflows/release.yml`, which builds
 packages and attaches them to a GitHub Release. Until the OBS `volucer-php-plugin` package has a PHP
 SDK to build against (OBS build VMs have no network), this is the distribution channel.
 
-- The tag is the Volucer release the plugin pins (`v0.10.0-rc.5`): a preflight step refuses a tag
-  that is not the `volucer-module` `tag =` in `Cargo.toml`, so the two names cannot drift.
+- The plugin is versioned independently of Volucer: the tag is the plugin version (`v0.1.0-rc.1`)
+  and a preflight step refuses a tag that does not match the workspace `version` in `Cargo.toml`.
+  The Volucer release the plugin is built against is pinned separately by the `volucer-module` and
+  `volucer-worker` `tag =` lines (currently `v0.10.0-rc.5`).
 - Matrix: PHP `8.5.14` and `8.3.38`, flavours `zts` and `nts`, on `ubuntu-latest`,
   `ubuntu-24.04-arm` and `windows-2022` — 12 jobs. **macOS is a separate job per architecture**
   (`macos-latest` for `aarch64-apple-darwin`, `macos-15-intel` for `x86_64-apple-darwin`) that
@@ -36,7 +38,7 @@ SDK to build against (OBS build VMs have no network), this is the distribution c
   checksums, unpacks every archive into its own directory, installs the `volucer` CLI from the pinned
   Volucer release, runs `volucer plugin verify` on each package, and checks the manifest fields and the
   NTS host's `$ORIGIN` runpath (running the x86_64 host from the package with no `LD_LIBRARY_PATH`).
-  Only then does `publish` flip the draft to a release. A suffix (`-rc.5`) marks it a pre-release.
+  Only then does `publish` flip the draft to a release. A suffix (`-rc.1`) marks it a pre-release.
 - `volucer plugin install <package-dir> /opt/volucer/plugins` installs a package; the installed
   directory is named from the manifest (`<language>-<runtime>`, for example `php-8.5.14`). The command
   ships in the `volucer` binary; from a Volucer checkout it runs as
