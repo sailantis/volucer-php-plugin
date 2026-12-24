@@ -206,7 +206,7 @@ makes the conformance test a statement about one release:
 
 ```toml
 [dev-dependencies]
-volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.3" }
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.4" }
 ```
 
 The split is deliberate and it is what keeps each CI self-contained: Volucer tests the loader against a
@@ -862,13 +862,21 @@ A tag `v*` on this repository runs `.github/workflows/release.yml`, which builds
 packages and attaches them to a GitHub Release. Until the OBS `volucer-php-plugin` package has a PHP
 SDK to build against (OBS build VMs have no network), this is the distribution channel.
 
-- The tag is the Volucer release the plugin pins (`v0.10.0-rc.3`): a preflight step refuses a tag
+- The tag is the Volucer release the plugin pins (`v0.10.0-rc.4`): a preflight step refuses a tag
   that is not the `volucer-module` `tag =` in `Cargo.toml`, so the two names cannot drift.
 - Matrix: PHP `8.5.14` and `8.3.38`, flavours `zts` and `nts`, on `ubuntu-latest`,
-  `ubuntu-24.04-arm`, `windows-2022`, `macos-26` (Intel) and `macos-26-arm64`.
+  `ubuntu-24.04-arm` and `windows-2022` — 12 jobs. **macOS is a separate job per architecture**
+  (`macos-latest` for `aarch64-apple-darwin`, `macos-15-intel` for `x86_64-apple-darwin`) that
+  builds all four combinations in a loop, so a release has 2 macOS jobs rather than 8: the Free plan
+  allows 5 concurrent macOS jobs, and 8 queued jobs used to be cancelled for lack of a runner,
+  blocking the release until it was re-run. The runner label must name the architecture the build
+  produces (`cargo build --lib` builds for the host; nothing passes `--target`), and the names are
+  not symmetric: `macos-latest`/`macos-26` are arm64, `macos-15-intel`/`macos-26-intel` are Intel.
   - On Linux and macOS the SDK is built from source in the job (`scripts/build-php-sdk.sh`);
     macOS uses Homebrew as the package provider (`/opt/homebrew` or `/usr/local`) and MacPorts
-    (`/opt/local`) when that is what the host has.
+    (`/opt/local`) when that is what the host has. The macOS job builds its own PHP tree per
+    combination and exports `PHP_SDK_PATH` each time, so cargo relinks the module against the new
+    engine; its timeout is 180 minutes because each Intel package takes 18–28 minutes.
   - On Windows both zips are downloaded by `scripts/build-php-sdk.ps1`, which knows the toolset
     tag each branch is published under: `vs17` for 8.5, `vs16` for 8.3.
 - Each package is a directory `php-<version>-<flavour>/` assembled by `examples/package`:
@@ -1798,7 +1806,8 @@ support.
 
 **`volucer-module` resolves by tag.** It lives in the Volucer repository, because a manifest and an
 ABI are promises the *host* enforces. `v0.9.0` was the first Volucer release that contained it; the
-workspace manifest currently pins `v0.10.0-rc.3`, which adds the manifest `threading` field and
+workspace manifest currently pins `v0.10.0-rc.4`, which adds the deferred request lifecycle
+(`VM_CAP_DEFERRED_FINISH`) the per-request path uses, on top of the manifest `threading` field and
 `probe_raw` the packaging example needs.
 
 Two earlier arrangements are worth knowing about, because both looked correct:
