@@ -36,7 +36,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # `macos-15` rather than `macos-latest`: arm64 `macos-latest` (macOS 26) jobs were cancelled
+        # after 15 minutes in the queue ("The job was not acquired by Runner of type hosted"),
+        # GitHub's arm64 capacity constraint. `macos-15` is still arm64, so this also tests whether
+        # the two arm64 images draw on separate capacity.
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
