@@ -219,10 +219,19 @@ fn build_fixture_extension(sdk: &volucer_php_sdk::Sdk, fixture: &Fixture, env_va
         );
     }
 
+    // **`VCToolsVersion` has to be in the process environment, not `build.env(...)`.**
+    // `cc` discovers MSVC through `find-msvc-tools`, which reads the variable from cc's environment
+    // snapshot; `Build::env` only reaches the child process, after the toolset has already been
+    // chosen (cc-rs #1688). Measured on cc 1.14.0: a fixture built with `Build::env` still linked
+    // with 14.44 while the 8.3.38 engine is 14.29. The guard restores the previous value, and runs
+    // on every return path.
+    let _pinned_toolset = toolset.as_ref().map(|version| {
+        let previous = std::env::var_os("VCToolsVersion");
+        std::env::set_var("VCToolsVersion", version);
+        ToolsetEnv(previous)
+    });
+
     let mut build = cc::Build::new();
-    if let Some(version) = &toolset {
-        build.env("VCToolsVersion", version);
-    }
     build
         .file(&source)
         .out_dir(&out_dir)
@@ -439,12 +448,27 @@ fn pe_linker_version(path: &std::path::Path) -> Option<(u16, u16, u16)> {
     Some((major, minor, minor))
 }
 
+/// Restores `VCToolsVersion` when the fixture build is over.
+///
+/// `cc` reads the variable from its environment snapshot during tool discovery, so it must stay
+/// in the process environment until the compiler has been resolved — `Build::env` is too late.
+struct ToolsetEnv(Option<std::ffi::OsString>);
+
+impl Drop for ToolsetEnv {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => std::env::set_var("VCToolsVersion", previous),
+            None => std::env::remove_var("VCToolsVersion"),
+        }
+    }
+}
+
 /// The version directory name of an installed MSVC toolset at or below `major.minor`.
 ///
 /// Returns the directory *name* (for example `14.44.35207`) rather than a path, because that is what
 /// `cc` can act on: it discovers MSVC through `find-msvc-tools`, which ignores `VCToolsInstallDir` and
-/// honours `VCToolsVersion`. Measured - the first attempt set the install directory and the runner still
-/// linked with 14.52.
+/// honours `VCToolsVersion` from the process environment. Measured - the first attempt set the install
+/// directory and the runner still linked with 14.52.
 ///
 /// PHP accepts a module linked with an *older or equal* toolset than the core, so the newest toolset not
 /// above the engine's is the best choice. `None` when none qualifies, in which case the build continues
