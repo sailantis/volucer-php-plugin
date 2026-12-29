@@ -958,9 +958,28 @@ echo json_encode([
 /// needs SQLite linked into this test binary: the Linux engine builds link `-lsqlite3` (and
 /// `libphp.so` needs `libsqlite3.so.0`), while the Windows engine's `pdo_sqlite.dll` links its own
 /// `libsqlite3.dll` that this binary never imports, and a stub build links no engine at all.
+///
+/// On Windows the engine also bundles no SQLite at all, and nothing loads `pdo_sqlite.dll` by
+/// default, so there is no connection to open: the test asserts only that the tuning is compiled
+/// out and reports `-1`.
 #[test]
 #[allow(unsafe_code)]
 fn sqlite_memory_statistics_are_disabled_at_startup() {
+    if cfg!(windows) {
+        // Start the engine before reading the result, so `-1` means "compiled out" rather than
+        // "the engine never started".
+        let Some(response) = run("sqlite-memstatus", "<?php echo 'ok';") else {
+            return;
+        };
+        assert_eq!(response.outcome, Outcome::Ok, "{}", response.log);
+        assert_eq!(
+            Engine::sqlite_memstatus_result(),
+            -1,
+            "the Windows engine has no bundled SQLite, so the tuning must not claim to have run"
+        );
+        return;
+    }
+
     let Some(response) = run(
         "sqlite-memstatus",
         r#"<?php
@@ -979,15 +998,6 @@ echo $db->query('SELECT 1')->fetchColumn() === 1 ? 'ok' : 'no';
     assert_eq!(response.body, b"ok", "{}", response.log);
 
     let rc = Engine::sqlite_memstatus_result();
-    if cfg!(windows) {
-        // `pdo_sqlite.dll` links its own SQLite, so there is nothing in the engine to tune and the
-        // tuning is compiled out.
-        assert_eq!(
-            rc, -1,
-            "the Windows engine has no bundled SQLite, so the tuning must not claim to have run"
-        );
-        return;
-    }
     // 0 = off, 21 = SQLITE_MISUSE (SQLite was initialized before engine startup).
     assert_eq!(
         rc, 0,
@@ -1045,6 +1055,18 @@ echo $db->query('SELECT 1')->fetchColumn() === 1 ? 'ok' : 'no';
 fn a_request_reports_the_deadline_it_is_running_under() {
     if !LINKED {
         require_engine_or_skip("this build was made without PHP_SDK_PATH");
+        return;
+    }
+
+    // The shim's monitor build (ZTS without PHP's per-thread timer: macOS and Windows) keeps
+    // `max_execution_time` at 0 deliberately, because the INI table is process-wide there and a
+    // request's budget written into it would describe every lane. The monitor enforces the budget
+    // privately; publishing it is specific to the per-thread-timer path this test covers.
+    if engine_is_thread_safe() && cfg!(any(windows, target_os = "macos")) {
+        eprintln!(
+            "skip a_request_reports_the_deadline_it_is_running_under: \
+             the monitor build keeps max_execution_time at 0"
+        );
         return;
     }
 
