@@ -524,3 +524,30 @@ jobs:
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" \
             -F draft=false -f make_latest=legacy >/dev/null
           echo "published ${GITHUB_REF_NAME}"
+
+  # Once the release is published, hand the tag to volucer-packaging, whose upstream-release
+  # workflow bumps the OBS and Alpine plugin recipes. The dispatch uses a GitHub App
+  # installation token: GITHUB_TOKEN cannot write to another repository. PACKAGING_CLIENT_ID /
+  # PACKAGING_APP_KEY are the app's credentials; the app is installed on
+  # sailantis/volucer-packaging only.
+  packaging:
+    name: Trigger packaging
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ secrets.PACKAGING_CLIENT_ID }}
+          private-key: ${{ secrets.PACKAGING_APP_KEY }}
+          owner: sailantis
+          repositories: volucer-packaging
+
+      - name: Dispatch the packaging workflow
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -eu
+          gh api repos/sailantis/volucer-packaging/dispatches --input - <<EOF
+          {"event_type":"upstream-release","client_payload":{"repo":"volucer-php-plugin","tag":"${GITHUB_REF_NAME}"}}
+          EOF
