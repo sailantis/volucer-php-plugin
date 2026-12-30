@@ -256,6 +256,8 @@ impl Client {
             protocol: "HTTP/1.1".to_string(),
             headers: Vec::new(),
             remote_addr: "127.0.0.1".to_string(),
+            remote_user: None,
+            client_cert: None,
             body_len: Some(0),
             script_filename: script.to_string(),
             https: false,
