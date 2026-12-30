@@ -6,7 +6,7 @@ members = ["crates/*"]
 #
 # The crate moved into the Volucer repository, because a manifest and an ABI are promises the *host*
 # enforces, so the type that holds them belongs wherever the loader is. `v0.9.0` was the first
-# release that contained it; the pin is now `v0.10.0-rc.5`, which adds the deferred request
+# release that contained it; the pin is now `v0.10.0`, which adds the deferred request
 # lifecycle (`VM_CAP_DEFERRED_FINISH`) the per-request path wants, the manifest `threading`
 # field and `probe_raw` the packaging example needs, and `volucer-module::install` with the
 # package checksum and installer library.
@@ -21,17 +21,17 @@ members = ["crates/*"]
 # `version.workspace = true`, so it inherits the workspace version, which is why the pin can name a
 # version at all. When Volucer releases past 0.9, this line moves with it.
 [workspace.package]
-version = "0.1.0-rc.1"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/sailantis/volucer-php-plugin"
 
 [workspace.dependencies]
-volucer-language-protocol = { version = "0.1.0-rc.1", path = "crates/volucer-language-protocol" }
+volucer-language-protocol = { version = "0.1.0", path = "crates/volucer-language-protocol" }
 # The host-side ABI: the loader, the manifest and the package verifier. By tag — see the comment above
 # the workspace table for why, and for the two arrangements that did not work.
-volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.5" }
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0" }
 # The worker protocol's codec. `--serve` writes frames with it rather than with a second
 # implementation of the same 16-byte header: the codec is symmetric by construction, so the bytes this
 # host writes are the bytes Volucer's own client reads, and a divergence is a compile error rather
@@ -39,11 +39,11 @@ volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-
 #
 # By tag for the same reason as `volucer-module`, and it is not on crates.io — the API answers 404 for
 # `volucer-worker`, so a version pin would resolve from nothing.
-volucer-worker = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0-rc.5" }
-volucer-php-ffi = { version = "0.1.0-rc.1", path = "crates/volucer-php-ffi" }
-volucer-php-module = { version = "0.1.0-rc.1", path = "crates/volucer-php-module" }
-volucer-php-sdk = { version = "0.1.0-rc.1", path = "crates/volucer-php-sdk" }
-volucer-plugin = { version = "0.1.0-rc.1", path = "crates/volucer-plugin" }
+volucer-worker = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0" }
+volucer-php-ffi = { version = "0.1.0", path = "crates/volucer-php-ffi" }
+volucer-php-module = { version = "0.1.0", path = "crates/volucer-php-module" }
+volucer-php-sdk = { version = "0.1.0", path = "crates/volucer-php-sdk" }
+volucer-plugin = { version = "0.1.0", path = "crates/volucer-plugin" }
 crc32c = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
