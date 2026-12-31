@@ -3751,54 +3751,93 @@ static PHP_FUNCTION(volucer_worker_take_request) {
                               ZEND_STRL(VPHP_ENVELOPE_PROP), g_worker_generation);
 }
 
-/* Build the ordered header pair list from a PHP header array: a value may be a
- * string or a list of strings, and a list becomes one header per element. */
+/* Build the ordered header pair list from a PHP header array. Two shapes are
+ * accepted: a map `name => string|list<string>` (one header per list element)
+ * and the SDK's canonical pair list `[[name, value], ...]`, which preserves
+ * order and repeated names. */
 static uint32_t vphp_build_header_pairs(zval *headers, vphp_pair **out_pairs,
                                         zend_string ***out_owned) {
-    uint32_t capacity = zend_hash_num_elements(Z_ARRVAL_P(headers));
+    uint32_t allocated = zend_hash_num_elements(Z_ARRVAL_P(headers));
     uint32_t built = 0;
     vphp_pair *pairs = NULL;
     zend_string **owned = NULL;
 
-    if (capacity > 0) {
-        pairs = safe_emalloc(capacity, sizeof(*pairs), 0);
-        owned = safe_emalloc(capacity, sizeof(*owned), 0);
+    if (allocated > 0) {
+        pairs = safe_emalloc(allocated, sizeof(*pairs), 0);
+        owned = safe_emalloc((size_t)allocated * 2, sizeof(*owned), 0);
 
+        zend_ulong index;
         zend_string *key;
         zval *val;
-        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(headers), key, val) {
-            if (!key || ZSTR_LEN(key) == 0) {
-                continue;
-            }
-            if (Z_TYPE_P(val) == IS_ARRAY) {
-                uint32_t extra = zend_hash_num_elements(Z_ARRVAL_P(val));
-                uint32_t total = built + extra;
-                pairs = safe_erealloc(pairs, total, sizeof(*pairs), 0);
-                owned = safe_erealloc(owned, total, sizeof(*owned), 0);
-                capacity = total;
-
-                zval *item;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                    if (built >= total) {
-                        break;
+        ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(headers), index, key, val) {
+            if (key && ZSTR_LEN(key) > 0) {
+                if (Z_TYPE_P(val) == IS_ARRAY) {
+                    uint32_t extra = zend_hash_num_elements(Z_ARRVAL_P(val));
+                    uint32_t total = built + extra;
+                    if (total > allocated) {
+                        allocated = total;
+                        pairs = safe_erealloc(pairs, allocated, sizeof(*pairs), 0);
+                        owned = safe_erealloc(owned, (size_t)allocated * 2, sizeof(*owned), 0);
                     }
-                    zend_string *value = zval_get_string(item);
-                    pairs[built].name      = ZSTR_VAL(key);
-                    pairs[built].name_len  = ZSTR_LEN(key);
-                    pairs[built].value     = ZSTR_VAL(value);
-                    pairs[built].value_len = ZSTR_LEN(value);
-                    owned[built]           = value;
-                    built++;
-                } ZEND_HASH_FOREACH_END();
+
+                    zval *item;
+                    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
+                        if (built >= total) {
+                            break;
+                        }
+                        zend_string *value = zval_get_string(item);
+                        pairs[built].name      = ZSTR_VAL(key);
+                        pairs[built].name_len  = ZSTR_LEN(key);
+                        pairs[built].value     = ZSTR_VAL(value);
+                        pairs[built].value_len = ZSTR_LEN(value);
+                        owned[built * 2]       = NULL;
+                        owned[built * 2 + 1]   = value;
+                        built++;
+                    } ZEND_HASH_FOREACH_END();
+                    continue;
+                }
+                if (built >= allocated) {
+                    allocated = built + 1;
+                    pairs = safe_erealloc(pairs, allocated, sizeof(*pairs), 0);
+                    owned = safe_erealloc(owned, (size_t)allocated * 2, sizeof(*owned), 0);
+                }
+                zend_string *value = zval_get_string(val);
+                pairs[built].name      = ZSTR_VAL(key);
+                pairs[built].name_len  = ZSTR_LEN(key);
+                pairs[built].value     = ZSTR_VAL(value);
+                pairs[built].value_len = ZSTR_LEN(value);
+                owned[built * 2]       = NULL;
+                owned[built * 2 + 1]   = value;
+                built++;
                 continue;
             }
-            zend_string *value = zval_get_string(val);
-            pairs[built].name      = ZSTR_VAL(key);
-            pairs[built].name_len  = ZSTR_LEN(key);
-            pairs[built].value     = ZSTR_VAL(value);
-            pairs[built].value_len = ZSTR_LEN(value);
-            owned[built]           = value;
-            built++;
+
+            /* A [name, value] pair: `[[name, value], ...]` is numeric-keyed. */
+            if (Z_TYPE_P(val) == IS_ARRAY) {
+                zval *name_zv = zend_hash_index_find(Z_ARRVAL_P(val), 0);
+                zval *value_zv = zend_hash_index_find(Z_ARRVAL_P(val), 1);
+                if (!name_zv || !value_zv) {
+                    continue;
+                }
+                zend_string *name = zval_get_string(name_zv);
+                if (ZSTR_LEN(name) == 0) {
+                    zend_string_release(name);
+                    continue;
+                }
+                if (built >= allocated) {
+                    allocated = built + 1;
+                    pairs = safe_erealloc(pairs, allocated, sizeof(*pairs), 0);
+                    owned = safe_erealloc(owned, (size_t)allocated * 2, sizeof(*owned), 0);
+                }
+                zend_string *value = zval_get_string(value_zv);
+                pairs[built].name      = ZSTR_VAL(name);
+                pairs[built].name_len  = ZSTR_LEN(name);
+                pairs[built].value     = ZSTR_VAL(value);
+                pairs[built].value_len = ZSTR_LEN(value);
+                owned[built * 2]       = name;
+                owned[built * 2 + 1]   = value;
+                built++;
+            }
         } ZEND_HASH_FOREACH_END();
     }
 
@@ -3808,8 +3847,10 @@ static uint32_t vphp_build_header_pairs(zval *headers, vphp_pair **out_pairs,
 }
 
 static void vphp_free_header_pairs(vphp_pair *pairs, zend_string **owned, uint32_t built) {
-    for (uint32_t i = 0; i < built; i++) {
-        zend_string_release(owned[i]);
+    for (uint32_t i = 0; i < built * 2; i++) {
+        if (owned[i]) {
+            zend_string_release(owned[i]);
+        }
     }
     if (owned) { efree(owned); }
     if (pairs) { efree(pairs); }

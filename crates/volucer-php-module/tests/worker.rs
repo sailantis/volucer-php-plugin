@@ -228,6 +228,39 @@ while (($path = \Volucer\Worker\take_request()) !== null) {
 }
 
 #[test]
+fn response_headers_accept_the_sdk_pair_list_shape() {
+    require_engine!("response_headers_accept_the_sdk_pair_list_shape");
+    let dir = scratch("header-pairs");
+    // The SDK's canonical Response headers are `[[name, value], ...]`; order and repeated names
+    // (Set-Cookie) must survive the crossing.
+    let script = write_script(
+        &dir,
+        "worker.php",
+        r#"<?php
+while (\Volucer\Worker\take_request() !== null) {
+    \Volucer\Worker\send_response(
+        200,
+        [['Content-Type', 'text/plain'], ['Set-Cookie', 'a=1'], ['Set-Cookie', 'b=2']],
+        'paired',
+    );
+}
+"#,
+    );
+
+    let replies = lane(script, &["/pairs"]).expect("the lane runs");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].headers,
+        vec![
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Set-Cookie".to_string(), "a=1".to_string()),
+            ("Set-Cookie".to_string(), "b=2".to_string()),
+        ]
+    );
+    assert_eq!(replies[0].body, "paired");
+}
+
+#[test]
 fn the_envelope_carries_the_request_that_was_handed_over() {
     require_engine!("the_envelope_carries_the_request_that_was_handed_over");
     let dir = scratch("envelope");
