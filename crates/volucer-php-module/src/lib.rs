@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use volucer_php_ffi::{
-    detach_current_thread, execute_attached, execute_attached_deferred, finish_request,
-    run_worker_raw, worker_supported, Engine, Handle, Outcome, Request, Response,
+    detach_current_thread, execute_attached, execute_attached_deferred, execute_attached_streaming,
+    finish_request, run_worker_raw, worker_supported, Engine, Handle, Outcome, Request, Response,
 };
 
 /// The ABI this module implements. Mirrors `VM_ABI_VERSION` in the header.
@@ -55,6 +55,11 @@ pub mod cap {
     pub const DEFERRED_FINISH: u32 = 2;
     /// `vm_worker_request` has the trailing WebSocket fields and the envelope exposes them.
     pub const WEBSOCKET_EVENT: u32 = 4;
+    /// `vm_execute_streaming` is exported and `vm_worker_request` has the trailing
+    /// `body_streamed` field; streaming helpers are present on `vm_worker_ops`.
+    pub const STREAM_REQUEST_BODY: u32 = 8;
+    /// The module supports streamed responses over `vm_worker_ops`.
+    pub const STREAM_RESPONSE: u32 = 16;
 }
 
 /// The `VM_OK`/`VM_ERR_*` and `VM_OUTCOME_*` values.
@@ -78,6 +83,7 @@ mod rc {
     pub const OUTCOME_EXIT: c_int = -2;
     pub const OUTCOME_BAILOUT: c_int = -3;
     pub const OUTCOME_TIMEOUT: c_int = -4;
+    pub const OUTCOME_BODY_ERROR: c_int = -5;
 }
 
 /// One borrowed name/value pair, as the header defines it.
@@ -109,16 +115,15 @@ pub struct VmRequest {
     pub server: *const VmPair,
     pub server_count: usize,
     pub timeout_seconds: c_long,
+    pub body_streamed: c_int,
+    pub content_length: std::os::raw::c_longlong,
 }
 
-/// One response header, as the header defines it.
-#[repr(C)]
-pub struct VmHeader {
-    pub name: *const c_char,
-    pub name_len: usize,
-    pub value: *const c_char,
-    pub value_len: usize,
-}
+/// Pulls a per-request body in chunks; mirrors `vm_body_source`.
+pub use volucer_php_ffi::BodySource as VmBodySource;
+
+/// One response header, as the header defines it. The same layout as a worker pair.
+pub type VmHeader = volucer_php_ffi::WorkerPair;
 
 /// One response, as the header defines it.
 #[repr(C)]
@@ -206,6 +211,17 @@ pub struct VmWorkerOps {
     pub send_response: Option<unsafe extern "C" fn(*const VmWorkerResponse, *mut c_void)>,
     /// Passed back to both unchanged.
     pub context: *mut c_void,
+    /// Pull the next request body chunk: 1 chunk, 0 end, negative error.
+    pub read_body:
+        Option<unsafe extern "C" fn(*mut *const c_char, *mut usize, usize, *mut c_void) -> c_int>,
+    /// Open a streamed response: 1 accepted, 0 buffer, negative error.
+    pub open_response:
+        Option<unsafe extern "C" fn(c_int, *const VmHeader, usize, *mut c_void) -> c_int>,
+    /// Write one response chunk: 1 written, 0 receiver gone, negative error.
+    pub write_response_chunk:
+        Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int>,
+    /// Finish the streamed response; complete = 0 truncates.
+    pub end_response: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
 }
 
 /// What the module is.
@@ -556,7 +572,25 @@ pub extern "C" fn vm_thread_detach() {
 #[no_mangle]
 pub unsafe extern "C" fn vm_execute(request: *const VmRequest, out: *mut VmResponse) -> c_int {
     // SAFETY: forwarded unchanged; the caller's obligation is described above.
-    unsafe { execute_entry(request, out, false) }
+    unsafe { execute_entry(request, out, false, None) }
+}
+
+/// Run one script with the request body pulled through `body` in chunks.
+///
+/// Same contract as [`vm_execute`], plus a `VM_OUTCOME_BODY_ERROR` outcome (status 413/408/502)
+/// when the body source fails. Advertised by `VM_CAP_STREAM_REQUEST_BODY`.
+///
+/// # Safety
+///
+/// `request` and `body` must be valid for the call, and `out` must be writable and non-NULL.
+#[no_mangle]
+pub unsafe extern "C" fn vm_execute_streaming(
+    request: *const VmRequest,
+    body: *const VmBodySource,
+    out: *mut VmResponse,
+) -> c_int {
+    // SAFETY: forwarded unchanged; the caller's obligation is described above.
+    unsafe { execute_entry(request, out, false, Some(body)) }
 }
 
 /// Run one script and fill `out` with its response, **leaving the PHP request open**.
@@ -576,7 +610,7 @@ pub unsafe extern "C" fn vm_execute_deferred(
     out: *mut VmResponse,
 ) -> c_int {
     // SAFETY: forwarded unchanged; the caller's obligation is described above.
-    unsafe { execute_entry(request, out, true) }
+    unsafe { execute_entry(request, out, true, None) }
 }
 
 /// Tears down the request left open by `vm_execute_deferred` on this thread.
@@ -594,7 +628,12 @@ pub extern "C" fn vm_request_finish() -> c_int {
 /// # Safety
 ///
 /// As [`vm_execute`].
-unsafe fn execute_entry(request: *const VmRequest, out: *mut VmResponse, deferred: bool) -> c_int {
+unsafe fn execute_entry(
+    request: *const VmRequest,
+    out: *mut VmResponse,
+    deferred: bool,
+    streaming: Option<*const VmBodySource>,
+) -> c_int {
     if out.is_null() {
         return fail(rc::ERR_BAD_ARGUMENT, "vm_execute: `out` was NULL");
     }
@@ -603,12 +642,12 @@ unsafe fn execute_entry(request: *const VmRequest, out: *mut VmResponse, deferre
 
     // SAFETY: `out` is non-NULL and was just zeroed; `request` is validated inside.
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-        execute_inner(request, out, deferred)
+        execute_inner(request, out, deferred, streaming)
     }));
     result.unwrap_or_else(|payload| {
         // SAFETY: `out` is valid and holds only module-owned state, which `vm_response_free` can
         // release. Doing it here keeps a panic from leaking what a partial fill allocated.
-        if deferred {
+        if deferred || streaming.is_some() {
             // A panic mid-request would otherwise leave the request open on a thread the host is
             // about to reuse; closing it here is the same recovery `vphp_request_begin` performs.
             let _ = finish_request();
@@ -663,6 +702,9 @@ pub extern "C" fn vm_last_error() -> *const c_char {
 #[no_mangle]
 pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     let mut bits = cap::DEFERRED_FINISH;
+    if linked() {
+        bits |= cap::STREAM_REQUEST_BODY | cap::STREAM_RESPONSE;
+    }
     if worker_supported() {
         bits |= cap::WORKER | cap::WEBSOCKET_EVENT;
     }
@@ -744,6 +786,10 @@ unsafe fn worker_run_inner(entrypoint: *const c_char, ops: *const VmWorkerOps) -
         take_request: ops.take_request,
         send_response: ops.send_response,
         context: ops.context,
+        read_body: ops.read_body,
+        open_response: ops.open_response,
+        write_response_chunk: ops.write_response_chunk,
+        end_response: ops.end_response,
     };
 
     // SAFETY: the host's callbacks obey the header's contract (no unwinding, pointers live until
@@ -769,6 +815,7 @@ fn outcome_code(outcome: Outcome) -> c_int {
         Outcome::Exit => rc::OUTCOME_EXIT,
         Outcome::Bailout => rc::OUTCOME_BAILOUT,
         Outcome::Timeout => rc::OUTCOME_TIMEOUT,
+        Outcome::BodyError => rc::OUTCOME_BODY_ERROR,
     }
 }
 
@@ -792,10 +839,35 @@ fn zeroed_response() -> VmResponse {
 /// # Safety
 ///
 /// `request` must be valid or NULL, and `out` must be a valid, zeroed [`VmResponse`].
-unsafe fn execute_inner(request: *const VmRequest, out: *mut VmResponse, deferred: bool) -> c_int {
+unsafe fn execute_inner(
+    request: *const VmRequest,
+    out: *mut VmResponse,
+    deferred: bool,
+    streaming: Option<*const VmBodySource>,
+) -> c_int {
     if request.is_null() {
         return fail(rc::ERR_BAD_ARGUMENT, "vm_execute: `request` was NULL");
     }
+    let streaming = match streaming {
+        None => None,
+        Some(source) if source.is_null() => {
+            return fail(
+                rc::ERR_BAD_ARGUMENT,
+                "vm_execute_streaming: `body` was NULL",
+            )
+        }
+        Some(source) => {
+            // SAFETY: the caller promised the source is valid for the call.
+            let source = unsafe { &*source };
+            if source.read_body.is_none() {
+                return fail(
+                    rc::ERR_BAD_ARGUMENT,
+                    "vm_execute_streaming: `body.read_body` was NULL",
+                );
+            }
+            Some(source)
+        }
+    };
     // `linked` before `RUNNING`, because the two failures mean different things and a stub module can
     // never satisfy the second: reporting "not started" would tell an operator to call `vm_start`
     // when the real problem is that this build has no PHP engine at all.
@@ -851,10 +923,14 @@ unsafe fn execute_inner(request: *const VmRequest, out: *mut VmResponse, deferre
     };
 
     // SAFETY: as above.
-    let body = match unsafe { bytes_opt(raw.body, raw.body_len, "body") } {
-        Ok(Some(body)) => body,
-        Ok(None) => &[],
-        Err(message) => return fail(rc::ERR_BAD_ARGUMENT, &message),
+    let body = if streaming.is_some() {
+        &[][..]
+    } else {
+        match unsafe { bytes_opt(raw.body, raw.body_len, "body") } {
+            Ok(Some(body)) => body,
+            Ok(None) => &[],
+            Err(message) => return fail(rc::ERR_BAD_ARGUMENT, &message),
+        }
     };
 
     let server = if raw.server.is_null() {
@@ -902,7 +978,9 @@ unsafe fn execute_inner(request: *const VmRequest, out: *mut VmResponse, deferre
 
     // The thread attached in `vm_thread_attach`; `execute_attached*` reports `NotAttached` if it
     // did not, which is why no separate check is needed here.
-    let executed = if deferred {
+    let executed = if let Some(source) = streaming {
+        execute_attached_streaming(script, &request, raw.content_length, source)
+    } else if deferred {
         execute_attached_deferred(script, &request)
     } else {
         execute_attached(script, &request)

@@ -117,7 +117,20 @@ enum {
      * it would overrun the module's storage. An older host writes only the fields
      * it knows, leaving the trailing ones zero (VM_WS_NONE), because the module
      * zeroes the struct before take_request. */
-    VM_CAP_WEBSOCKET_EVENT = 4
+    VM_CAP_WEBSOCKET_EVENT = 4,
+    /* Request bodies can be pulled in chunks instead of arriving as one buffer:
+     * vm_execute_streaming() (with a vm_body_source) for per-request execution,
+     * and the trailing body_streamed field of vm_worker_request plus the
+     * read_body / open_response / write_response_chunk / end_response callbacks
+     * of vm_worker_ops for worker lanes. A module that advertises this bit was
+     * built from a header that also carries the WebSocket fields, so the host
+     * writes the full vm_worker_request to it. */
+    VM_CAP_STREAM_REQUEST_BODY = 8,
+    /* The module exports the response-streaming callbacks of vm_worker_ops
+     * (open_response / write_response_chunk / end_response are only called from
+     * PHP when they are set, so advertising this is separate from
+     * VM_CAP_STREAM_REQUEST_BODY). */
+    VM_CAP_STREAM_RESPONSE = 16
 };
 
 /* Values for vm_worker_request.ws_kind. Zero means an ordinary request. */
@@ -145,7 +158,11 @@ enum {
     VM_OUTCOME_BAILOUT = -3,
     /* max_execution_time fired. Unwinds like a bailout, but the body is a
      * complete error page rather than a truncated one. */
-    VM_OUTCOME_TIMEOUT = -4
+    VM_OUTCOME_TIMEOUT = -4,
+    /* The streamed request body failed before the script could use it (too
+     * large, stalled, or aborted). No application code ran; status is 413, 408
+     * or 502 and the body is a short explanation. */
+    VM_OUTCOME_BODY_ERROR = -5
 };
 
 /* One name/value pair, used for both request server variables and response
@@ -191,7 +208,27 @@ typedef struct {
     /* Wall-clock budget for the script. <= 0 means no limit, matching PHP's
      * own max_execution_time=0. */
     long timeout_seconds;
+    /* Trailing fields, written only to a module advertising
+     * VM_CAP_STREAM_REQUEST_BODY. When body_streamed is non-zero the body is
+     * pulled through the vm_body_source passed to vm_execute_streaming(); body
+     * is NULL and body_len is 0. content_length is the length the client
+     * declared, or -1 when it declared none (chunked). */
+    int body_streamed;
+    long long content_length;
 } vm_request;
+
+/* Pulls one request's body in chunks. Used by vm_execute_streaming(); the
+ * module calls read_body during php_request_startup() (PHP's rfc1867 multipart
+ * parser) and whenever the script reads php://input, so the same native upload
+ * API works without buffering the whole body.
+ *
+ * read_body fills up to `count` bytes: > 0 bytes read, 0 end of body, -2 too
+ * large, -3 timed out, -1 read error. It may block (backpressure and the
+ * server's body_read_timeout live there) and must not unwind. */
+typedef struct {
+    long (*read_body)(char *buffer, size_t count, void *context);
+    void *context;
+} vm_body_source;
 
 /* One response header. Pointers are owned by the response and are released by
  * vm_response_free(). */
@@ -342,6 +379,16 @@ VM_API int vm_execute(const vm_request *request, vm_response *out);
  * return leaves no request open. Advertised by VM_CAP_DEFERRED_FINISH. */
 VM_API int vm_execute_deferred(const vm_request *request, vm_response *out);
 
+/* vm_execute() with the request body pulled through `body` instead of read
+ * from request->body. Advertised by VM_CAP_STREAM_REQUEST_BODY.
+ *
+ * Same validation, return codes and outcomes as vm_execute(), plus
+ * VM_OUTCOME_BODY_ERROR (status 413/408/502) when the body source fails before
+ * the script can run. */
+VM_API int vm_execute_streaming(const vm_request *request,
+                                const vm_body_source *body,
+                                vm_response *out);
+
 /* Tear down the request vm_execute_deferred() left open on this thread.
  *
  * Returns 1 when a request was active and has been shut down, 0 when there was
@@ -458,6 +505,10 @@ typedef struct {
     unsigned long long ws_connection;
     int ws_kind;
     int ws_binary;
+    /* Trailing field, written only to a module advertising
+     * VM_CAP_STREAM_REQUEST_BODY. Non-zero means the body is pulled via the
+     * host's read_body callback; body is NULL and body_len is 0. */
+    int body_streamed;
 } vm_worker_request;
 
 /* The answer to one vm_worker_request.
@@ -498,11 +549,33 @@ typedef struct {
     /* Deliver one response.
      *
      * Called at most once per request. `response` is only valid for the
-     * duration of the call; a host that needs the body copies it. */
+     * duration of the call; a host that needs the body copies it. Refused once
+     * open_response() has opened a stream for the request. */
     void (*send_response)(const vm_worker_response *response, void *context);
 
     /* Passed back to both callbacks unchanged. */
     void *context;
+
+    /* Trailing callbacks, present only when the module advertises
+     * VM_CAP_STREAM_REQUEST_BODY (read_body) or VM_CAP_STREAM_RESPONSE
+     * (the response callbacks). A host that predates them passes a shorter
+     * struct; the module only calls one when PHP asks for it, which can only
+     * happen through a host that filled these fields. */
+    /* Pull the next request body chunk of at most `max` bytes: 1 chunk, 0 end,
+     * -2 too large, -3 timed out, -1 read error. `*data` stays valid until the
+     * next read_body or send_response/end_response on this lane. Used only when
+     * the request's body_streamed is non-zero. */
+    int (*read_body)(const char **data, size_t *len, size_t max, void *context);
+    /* Open a streamed response: 1 accepted, 0 host will buffer the whole body
+     * (relay policy refused), negative on error. */
+    int (*open_response)(int status, const vm_header *headers, size_t header_count,
+                         void *context);
+    /* Write one response chunk: 1 written, 0 receiver gone (client
+     * disconnected), negative on error. */
+    int (*write_response_chunk)(const char *data, size_t len, void *context);
+    /* Finish the response opened by open_response(). Called exactly once;
+     * complete = 0 truncates the response. */
+    void (*end_response)(int complete, void *context);
 } vm_worker_ops;
 
 /* Report which optional capabilities this module has. Additive: an older

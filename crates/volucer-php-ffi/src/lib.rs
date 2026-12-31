@@ -188,13 +188,19 @@ pub enum Outcome {
     /// the macOS/Windows ZTS build it raises PHP's own interrupt — either way PHP itself reports
     /// the timeout, rather than the shim unwinding the script from outside.
     Timeout,
+    /// The streamed request body failed (too large, timed out, or a read error) before the script
+    /// could use it. The status is 413, 408 or 502 and the body is a short explanation.
+    BodyError,
 }
 
 impl Outcome {
     /// Whether the captured body can be delivered as-is.
     #[must_use]
     pub fn body_is_trustworthy(self) -> bool {
-        matches!(self, Outcome::Ok | Outcome::Exit | Outcome::Timeout)
+        matches!(
+            self,
+            Outcome::Ok | Outcome::Exit | Outcome::Timeout | Outcome::BodyError
+        )
     }
 }
 
@@ -285,6 +291,17 @@ struct RawRequestInfo {
     server_vals: *const *const c_char,
     server_count: usize,
     timeout_seconds: c_long,
+    body_streamed: c_int,
+    content_length: std::os::raw::c_longlong,
+}
+
+/// Pulls a per-request body in chunks instead of reading a buffer. Mirrors `vphp_body_source`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BodySource {
+    /// Fills up to `count` bytes: > 0 bytes read, 0 end, -2 too large, -3 timed out, -1 error.
+    pub read_body: Option<unsafe extern "C" fn(*mut c_char, usize, *mut c_void) -> c_long>,
+    pub context: *mut c_void,
 }
 
 /// The C shim's return codes. Kept in sync with `vphp_outcome` in `shim/volucer_php.h`.
@@ -301,6 +318,8 @@ mod rc {
     /// A second thread asked to attach to a non-thread-safe engine. See
     /// [`Error::ThreadTaken`](super::Error::ThreadTaken).
     pub const THREAD_TAKEN: std::os::raw::c_int = -8;
+    /// The streamed request body failed before the script could use it.
+    pub const BODY_ERROR: std::os::raw::c_int = -9;
 }
 
 /// The C shim, when PHP is linked into this build.
@@ -346,6 +365,14 @@ mod ffi {
         pub fn request_execute(filename: *const c_char) -> c_int;
         #[link_name = "vphp_execute"]
         pub fn execute(filename: *const c_char, info: *const RawRequestInfo) -> c_int;
+        #[link_name = "vphp_execute_streaming"]
+        pub fn execute_streaming(
+            filename: *const c_char,
+            info: *const RawRequestInfo,
+            source: *const super::BodySource,
+        ) -> c_int;
+        #[link_name = "vphp_body_error_status"]
+        pub fn body_error_status() -> c_int;
         #[link_name = "vphp_request_finish"]
         pub fn request_finish() -> c_int;
 
@@ -428,6 +455,16 @@ mod stub {
     }
     pub extern "C" fn execute(_f: *const c_char, _i: *const RawRequestInfo) -> c_int {
         rc::NO_ENGINE
+    }
+    pub extern "C" fn execute_streaming(
+        _f: *const c_char,
+        _i: *const RawRequestInfo,
+        _s: *const super::BodySource,
+    ) -> c_int {
+        rc::NO_ENGINE
+    }
+    pub extern "C" fn body_error_status() -> c_int {
+        0
     }
     pub extern "C" fn request_finish() -> c_int {
         0
@@ -518,6 +555,8 @@ mod shim {
         request_begin(info: *const RawRequestInfo) -> c_int,
         request_execute(filename: *const c_char) -> c_int,
         execute(filename: *const c_char, info: *const RawRequestInfo) -> c_int,
+        execute_streaming(filename: *const c_char, info: *const RawRequestInfo, source: *const super::BodySource) -> c_int,
+        body_error_status() -> c_int,
         request_finish() -> c_int,
         response_valid() -> c_int,
         response_status() -> c_int,
@@ -1162,6 +1201,68 @@ pub fn execute_attached(
     }
 }
 
+/// Run one script with the request body pulled through `source` in chunks.
+///
+/// `content_length` is the length the client declared, or `-1` when it declared none. PHP's native
+/// body parsing (rfc1867 multipart into `$_POST`/`$_FILES`, urlencoded forms, `php://input`) reads
+/// from `source` through the SAPI's `read_post`, so memory stays bounded by chunks instead of
+/// `server.max_body`.
+///
+/// A body failure returns `Ok` with [`Outcome::BodyError`] and a 413/408/502 synthetic response.
+///
+/// # Errors
+///
+/// The same set [`execute_attached`] reports.
+pub fn execute_attached_streaming(
+    script: impl AsRef<Path>,
+    request: &Request<'_>,
+    content_length: i64,
+    source: &BodySource,
+) -> Result<Response, Error> {
+    let script = to_cstring(script.as_ref().as_os_str(), "script path")?;
+    let mut prepared = request.prepare()?.with_path(&script);
+    prepared.raw.body_streamed = 1;
+    prepared.raw.content_length = content_length as std::os::raw::c_longlong;
+
+    let copied = *source;
+    let code = shim::execute_streaming(script.as_ptr(), &prepared.raw, &copied);
+    match code {
+        rc::NO_ENGINE => Err(Error::NoEngine),
+        rc::NOT_ATTACHED => Err(Error::NotAttached),
+        rc::STARTUP_FAILED => Err(Error::RequestStartup),
+        rc::BODY_ERROR => {
+            // The shim either shut the request down itself (startup failure) or left it active
+            // (failure while the script ran); finish_request is idempotent.
+            shim::request_finish();
+            Ok(body_error_response(shim::body_error_status()))
+        }
+        other => {
+            let response = Response::capture(outcome_from(other));
+            shim::request_finish();
+            Ok(response)
+        }
+    }
+}
+
+fn body_error_response(status: c_int) -> Response {
+    let (status, text) = match status {
+        413 => (413u16, "Request Entity Too Large"),
+        408 => (408u16, "Request Timeout"),
+        _ => (502u16, "Bad Gateway"),
+    };
+    Response {
+        outcome: Outcome::BodyError,
+        status,
+        headers: vec![(
+            "Content-Type".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        )],
+        body: text.as_bytes().to_vec(),
+        log: String::new(),
+        had_fatal: false,
+    }
+}
+
 /// Run one script and capture its response **without** shutting the request down yet.
 ///
 /// Returns the captured [`Response`]; the PHP request remains active on this thread until
@@ -1438,6 +1539,8 @@ pub struct WorkerRequest {
     headers: Vec<(String, String)>,
     /// The WebSocket event this request reports, if any.
     websocket: Option<WebSocketEvent>,
+    /// Whether the body is pulled through [`WorkerOps::read_body`] instead of held in `body`.
+    body_streamed: bool,
 }
 
 impl WorkerRequest {
@@ -1476,6 +1579,7 @@ pub struct WorkerRequestBuilder {
     server: Vec<(String, String)>,
     headers: Vec<(String, String)>,
     websocket: Option<WebSocketEvent>,
+    body_streamed: bool,
 }
 
 impl WorkerRequestBuilder {
@@ -1529,6 +1633,13 @@ impl WorkerRequestBuilder {
     #[must_use]
     pub fn body(mut self, body: &[u8]) -> Self {
         self.body = body.to_vec();
+        self
+    }
+
+    /// Mark the body as streamed: pulled through [`WorkerOps::read_body`] instead of `body`.
+    #[must_use]
+    pub fn body_streamed(mut self, streamed: bool) -> Self {
+        self.body_streamed = streamed;
         self
     }
 
@@ -1596,6 +1707,7 @@ impl WorkerRequestBuilder {
             server: self.server,
             headers: self.headers,
             websocket: self.websocket,
+            body_streamed: self.body_streamed,
         }
     }
 }
@@ -1689,6 +1801,7 @@ pub struct BorrowedWorkerRequest {
     pub ws_connection: u64,
     pub ws_kind: std::ffi::c_int,
     pub ws_binary: std::ffi::c_int,
+    pub body_streamed: std::ffi::c_int,
 }
 
 /// The callbacks a host publishes for one worker lane.
@@ -1728,6 +1841,26 @@ pub trait WorkerOps: Send + Sync {
     /// `response` borrows data this crate owns for the duration of the call only, so a host that needs
     /// the body past this point must copy it.
     fn send_response(&self, response: &WorkerResponse);
+
+    /// Pull up to `max` bytes of a streamed request body: `Ok(Some(bytes))`, `Ok(None)` at the
+    /// end, or `Err(code)` (-2 too large, -3 timed out, -1 read error). Default: unsupported.
+    fn read_body(&self, _max: usize) -> Result<Option<Vec<u8>>, i32> {
+        Err(-1)
+    }
+
+    /// Open a streamed response: `1` accepted, `0` host buffers the whole body, negative on
+    /// error. Default: unsupported.
+    fn open_response(&self, _status: i32, _headers: &[(String, String)]) -> i32 {
+        -1
+    }
+
+    /// Write one response chunk: `1` written, `0` receiver gone, negative on error.
+    fn write_response_chunk(&self, _chunk: &[u8]) -> i32 {
+        -1
+    }
+
+    /// Finish the streamed response opened by [`Self::open_response`].
+    fn end_response(&self, _complete: bool) {}
 }
 
 /// One request's owned backing storage, plus the [`AbiWorkerRequest`] that points into it.
@@ -1754,6 +1887,7 @@ struct OwnedRequest {
     server: Vec<WorkerPair>,
     headers: Vec<WorkerPair>,
     websocket: Option<WebSocketEvent>,
+    body_streamed: bool,
 }
 
 impl OwnedRequest {
@@ -1827,6 +1961,7 @@ impl OwnedRequest {
             server,
             headers,
             websocket: request.websocket,
+            body_streamed: request.body_streamed,
         })
     }
 
@@ -1852,12 +1987,16 @@ impl OwnedRequest {
                 .as_ref()
                 .map_or(std::ptr::null(), |v| v.as_ptr()),
             cookie_len: self.cookie.as_ref().map_or(0, |v| v.as_bytes().len()),
-            body: if self.body.is_empty() {
+            body: if self.body_streamed || self.body.is_empty() {
                 std::ptr::null()
             } else {
                 self.body.as_ptr().cast()
             },
-            body_len: self.body.len(),
+            body_len: if self.body_streamed {
+                0
+            } else {
+                self.body.len()
+            },
             server: self.server.as_ptr(),
             server_count: self.server.len(),
             headers: self.headers.as_ptr(),
@@ -1865,6 +2004,7 @@ impl OwnedRequest {
             ws_connection: websocket.connection,
             ws_kind: std::ffi::c_int::from(websocket.kind),
             ws_binary: std::ffi::c_int::from(websocket.binary),
+            body_streamed: std::ffi::c_int::from(self.body_streamed),
         }
     }
 }
@@ -1878,6 +2018,8 @@ impl OwnedRequest {
 struct OpsContext<'a> {
     ops: &'a dyn WorkerOps,
     in_flight: Mutex<Option<OwnedRequest>>,
+    /// The chunk handed to PHP by [`worker_trampoline_read`]; kept until the next read.
+    body_chunk: Mutex<Vec<u8>>,
 }
 
 /// One host callback, kept out of C's way.
@@ -1938,6 +2080,103 @@ unsafe extern "C" fn worker_trampoline_send(response: *const WorkerResponse, con
     *lock_ctx(&context.in_flight) = None;
 }
 
+unsafe extern "C" fn worker_trampoline_read(
+    data: *mut *const c_char,
+    len: *mut usize,
+    max: usize,
+    context: *mut c_void,
+) -> c_int {
+    if data.is_null() || len.is_null() || context.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `worker_trampoline_take`.
+    let context = unsafe { &*(context as *const OpsContext<'_>) };
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.ops.read_body(max)));
+    match result {
+        Ok(Ok(Some(bytes))) => {
+            let mut slot = lock_ctx(&context.body_chunk);
+            *slot = bytes;
+            // SAFETY: `data`/`len` are non-NULL; the slice lives in the context until the next read.
+            unsafe {
+                *data = slot.as_ptr().cast();
+                *len = slot.len();
+            }
+            1
+        }
+        Ok(Ok(None)) => 0,
+        Ok(Err(code)) => code,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn worker_trampoline_open(
+    status: c_int,
+    headers: *const WorkerPair,
+    header_count: usize,
+    context: *mut c_void,
+) -> c_int {
+    if context.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `worker_trampoline_take`.
+    let context = unsafe { &*(context as *const OpsContext<'_>) };
+    let pairs: Vec<(String, String)> = if headers.is_null() || header_count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the module promises `header_count` valid pairs for this call.
+        let slice = unsafe { std::slice::from_raw_parts(headers, header_count) };
+        slice
+            .iter()
+            .map(|pair| {
+                let (name, value) = unsafe { pair.as_strs() };
+                (name.to_string(), value.to_string())
+            })
+            .collect()
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        context.ops.open_response(status, &pairs)
+    })) {
+        Ok(rc) => rc,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn worker_trampoline_write(
+    data: *const c_char,
+    len: usize,
+    context: *mut c_void,
+) -> c_int {
+    if context.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `worker_trampoline_take`.
+    let context = unsafe { &*(context as *const OpsContext<'_>) };
+    // SAFETY: the module promises `len` valid bytes for this call.
+    let chunk: &[u8] = if data.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        context.ops.write_response_chunk(chunk)
+    })) {
+        Ok(rc) => rc,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn worker_trampoline_end(complete: c_int, context: *mut c_void) {
+    if context.is_null() {
+        return;
+    }
+    // SAFETY: as in `worker_trampoline_take`.
+    let context = unsafe { &*(context as *const OpsContext<'_>) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        context.ops.end_response(complete != 0)
+    }));
+}
+
 /// Lock, treating a poisoned mutex as usable.
 ///
 /// A panic inside a callback leaves the lock poisoned. Refusing every later request because one panicked
@@ -1955,6 +2194,12 @@ struct RawWorkerOps {
     take_request: Option<unsafe extern "C" fn(*mut BorrowedWorkerRequest, *mut c_void) -> c_int>,
     send_response: Option<unsafe extern "C" fn(*const WorkerResponse, *mut c_void)>,
     context: *mut c_void,
+    read_body:
+        Option<unsafe extern "C" fn(*mut *const c_char, *mut usize, usize, *mut c_void) -> c_int>,
+    open_response:
+        Option<unsafe extern "C" fn(c_int, *const WorkerPair, usize, *mut c_void) -> c_int>,
+    write_response_chunk: Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int>,
+    end_response: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
 }
 
 /// A host's raw worker callbacks, called with borrowed pointers and no intermediate copy.
@@ -1982,6 +2227,17 @@ pub struct RawWorkerTable {
     pub send_response: Option<unsafe extern "C" fn(*const WorkerResponse, *mut c_void)>,
     /// Passed back to both callbacks unchanged.
     pub context: *mut c_void,
+    /// Pull the next request body chunk (see `vm_worker_ops` in the module header).
+    pub read_body:
+        Option<unsafe extern "C" fn(*mut *const c_char, *mut usize, usize, *mut c_void) -> c_int>,
+    /// Open a streamed response.
+    pub open_response:
+        Option<unsafe extern "C" fn(c_int, *const WorkerPair, usize, *mut c_void) -> c_int>,
+    /// Write one response chunk.
+    pub write_response_chunk:
+        Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int>,
+    /// Finish the streamed response.
+    pub end_response: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
 }
 
 /// Whether this build can run worker lanes at all.
@@ -2009,6 +2265,7 @@ pub fn run_worker(entrypoint: impl AsRef<Path>, ops: &dyn WorkerOps) -> Result<O
     let context = OpsContext {
         ops,
         in_flight: Mutex::new(None),
+        body_chunk: Mutex::new(Vec::new()),
     };
     let raw = RawWorkerOps {
         take_request: Some(worker_trampoline_take),
@@ -2018,6 +2275,10 @@ pub fn run_worker(entrypoint: impl AsRef<Path>, ops: &dyn WorkerOps) -> Result<O
         context: (&context as *const OpsContext<'_>)
             .cast_mut()
             .cast::<c_void>(),
+        read_body: Some(worker_trampoline_read),
+        open_response: Some(worker_trampoline_open),
+        write_response_chunk: Some(worker_trampoline_write),
+        end_response: Some(worker_trampoline_end),
     };
 
     // SAFETY: `entrypoint` is a live C string and `raw` is a fully populated ops table whose
@@ -2146,6 +2407,8 @@ impl Request<'_> {
                 timeout_seconds: self
                     .timeout
                     .map_or(0, |t| c_long::try_from(t).unwrap_or(c_long::MAX)),
+                body_streamed: 0,
+                content_length: -1,
             },
         };
 
@@ -2320,6 +2583,7 @@ fn outcome_from(code: c_int) -> Outcome {
         rc::EXIT => Outcome::Exit,
         rc::BAILOUT => Outcome::Bailout,
         rc::TIMEOUT => Outcome::Timeout,
+        rc::BODY_ERROR => Outcome::BodyError,
         _ => Outcome::Ok,
     }
 }

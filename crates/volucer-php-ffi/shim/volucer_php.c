@@ -61,7 +61,9 @@ static char *vphp_strtok_r(char *str, const char *delim, char **saveptr) {
 #include "Zend/zend_llist.h"
 #include "Zend/zend_stream.h"
 #include "Zend/zend_signal.h"
+#include "Zend/zend_smart_str.h"
 #include "ext/standard/dl.h"
+#include "ext/spl/spl_exceptions.h"
 #include "ext/standard/dl_arginfo.h"
 
 #include "volucer_php.h"
@@ -141,6 +143,20 @@ ZEND_TLS const char *g_body;
 ZEND_TLS size_t g_body_len;
 ZEND_TLS size_t g_body_pos;
 ZEND_TLS const char *g_cookie;
+
+/* Non-NULL for a request whose body is pulled in chunks by vphp_read_post()
+ * instead of served from g_body. g_body_error holds the last negative
+ * read_body code (-2 too large, -3 timed out, -1 read error). */
+ZEND_TLS const vphp_body_source *g_body_source;
+ZEND_TLS int g_body_error;
+
+static int vphp_body_error_http_status(int code) {
+    switch (code) {
+        case -2: return 413;
+        case -3: return 408;
+        default: return 502;
+    }
+}
 
 /* PHP's error-log lines for the current request. */
 ZEND_TLS char *g_log;
@@ -1379,6 +1395,25 @@ static int vphp_send_headers(sapi_headers_struct *sapi_headers) {
 }
 
 static size_t vphp_read_post(char *buffer, size_t count) {
+    if (g_body_source && g_body_source->read_body) {
+        if (g_body_error != 0) {
+            return 0;
+        }
+        size_t total = 0;
+        while (total < count) {
+            long n = g_body_source->read_body(buffer + total, count - total,
+                                              g_body_source->context);
+            if (n > 0) {
+                total += (size_t)n;
+                continue;
+            }
+            if (n < 0) {
+                g_body_error = (int)n;
+            }
+            break;
+        }
+        return total;
+    }
     if (!g_body || g_body_pos >= g_body_len) {
         return 0;
     }
@@ -2444,9 +2479,15 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
     g_fatal_seen = 0;
     g_body_pos = 0;
     g_exit_unwound = 0;
+    g_body_error = 0;
 
-    g_body = info->body;
-    g_body_len = info->body ? info->body_len : 0;
+    /* vphp_execute_streaming() set the source before this call; only a buffered
+     * request clears it. (vphp_request_finish() clears it after a streamed one.) */
+    if (!info->body_streamed) {
+        g_body_source = NULL;
+    }
+    g_body = info->body_streamed ? NULL : info->body;
+    g_body_len = info->body_streamed ? 0 : (info->body ? info->body_len : 0);
     g_cookie = info->cookie;
 
     g_server_keys = info->server_keys;
@@ -2464,7 +2505,10 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
     SG(request_info).query_string = (char *)info->query_string;
     SG(request_info).content_type = info->content_type;
     SG(request_info).cookie_data = (char *)info->cookie;
-    SG(request_info).content_length = (zend_long)g_body_len;
+    SG(request_info).content_length = (zend_long)(
+        info->body_streamed
+            ? (info->content_length >= 0 ? info->content_length : 0)
+            : g_body_len);
     SG(request_info).path_translated = (char *)info->path_translated;
     SG(request_info).proto_num = 1001; /* HTTP/1.1 */
 
@@ -2512,6 +2556,15 @@ VPHP_API int vphp_request_begin(const vphp_request_info *info) {
     g_request_active = 1;
 
     SG(server_context) = NULL;
+
+    /* The streamed body failed while PHP was starting the request (rfc1867's
+     * multipart parse or the standard form reader). Tear it down and report
+     * the error rather than running the application on a truncated body. */
+    if (g_body_error != 0) {
+        zend_try { php_request_shutdown(NULL); } zend_catch { } zend_end_try();
+        g_request_active = 0;
+        return VPHP_BODY_ERROR;
+    }
 
     /* php_request_startup() does not reset these on this path, so an explicit
      * status or a sent-headers flag from the previous request on this thread
@@ -2833,6 +2886,8 @@ VPHP_API int vphp_request_finish(void) {
     g_body = NULL;
     g_body_len = 0;
     g_body_pos = 0;
+    g_body_source = NULL;
+    g_body_error = 0;
     g_cookie = NULL;
     g_server_keys = NULL;
     g_server_vals = NULL;
@@ -2847,6 +2902,33 @@ VPHP_API int vphp_execute(const char *filename, const vphp_request_info *info) {
         return rc;
     }
     return vphp_request_execute(filename);
+}
+
+VPHP_API int vphp_execute_streaming(const char *filename,
+                                    const vphp_request_info *info,
+                                    const vphp_body_source *source) {
+    if (!source || !source->read_body) {
+        set_last_error("vphp_execute_streaming needs a body source");
+        return VPHP_STARTUP_FAILED;
+    }
+    g_body_source = source;
+    int rc = vphp_request_begin(info);
+    if (rc != VPHP_OK) {
+        g_body_source = NULL;
+        return rc;
+    }
+    int outcome = vphp_request_execute(filename);
+    if (g_body_error != 0) {
+        /* The body failed while the script ran (php://input or a lazy read).
+         * The request stays active for the caller to finish, like any other
+         * outcome; the error code is reported instead of a normal outcome. */
+        return VPHP_BODY_ERROR;
+    }
+    return outcome;
+}
+
+VPHP_API int vphp_body_error_status(void) {
+    return g_body_error != 0 ? vphp_body_error_http_status(g_body_error) : 0;
 }
 
 VPHP_API int vphp_ini_set(const char *name, const char *value, int stage) {
@@ -3164,11 +3246,53 @@ ZEND_TLS zend_long g_worker_timeout_seconds;
  * send_response() and the envelope accessors can reach it. */
 ZEND_TLS vphp_worker_request g_worker_request;
 
+/* 1 once a streamed request's body has been read to the end (or failed). */
+ZEND_TLS int g_worker_body_done;
+
+/* 1 while a streamed response opened by stream_begin() is waiting for
+ * stream_end(). send_response() and take_request() are refused meanwhile. */
+ZEND_TLS int g_worker_stream_open;
+
+/* Backs vphp_read_post() for a streamed worker request: the resident request
+ * already exists, but php://input inside the script reads through the SAPI's
+ * read_post callback, so it must pull from the host as well. */
+ZEND_TLS vphp_body_source g_worker_body_source;
+
+static long vphp_worker_body_read(char *buffer, size_t count, void *context) {
+    (void)context;
+    if (!g_worker_ops || !g_worker_ops->read_body) {
+        return -1;
+    }
+    const char *data = NULL;
+    size_t len = 0;
+    int rc = g_worker_ops->read_body(&data, &len, count, g_worker_ops->context);
+    if (rc == 1) {
+        size_t take = len < count ? len : count;
+        if (data && take > 0) {
+            memcpy(buffer, data, take);
+        }
+        return (long)take;
+    }
+    return rc == 0 ? 0 : (long)rc;
+}
+
 /* Incremented on every take_request() that returns a request. */
 ZEND_TLS zend_long g_worker_generation;
 
 /* \Volucer\Worker\Envelope, registered by the worker module's MINIT. */
 static zend_class_entry *vphp_envelope_ce = NULL;
+
+/* \Volucer\Worker\BodyException, registered by the worker module's MINIT. */
+static zend_class_entry *vphp_body_exception_ce = NULL;
+
+static void volucer_throw_body_exception(int code) {
+    int status = code == -2 ? 413 : code == -3 ? 408 : 502;
+    const char *message = code == -2
+                              ? "the request body exceeds the server's max_body limit"
+                              : code == -3 ? "timed out reading the request body"
+                                           : "reading the request body failed";
+    zend_throw_exception(vphp_body_exception_ce, message, status);
+}
 
 /* The private property carrying an envelope's generation. */
 #define VPHP_ENVELOPE_PROP "_volucerGeneration"
@@ -3305,15 +3429,106 @@ static PHP_METHOD(Volucer_Worker_Envelope, cookieHeader) {
     RETURN_STRINGL(g_worker_request.cookie, g_worker_request.cookie_len);
 }
 
+/* Whether the request body is pulled in chunks (readBody()) rather than
+ * already in memory. */
+static PHP_METHOD(Volucer_Worker_Envelope, bodyStreamed) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis())) {
+        RETURN_FALSE;
+    }
+    RETURN_BOOL(g_worker_request.body_streamed != 0);
+}
+
+/* Read the next chunk of a streamed request body, at most $maxBytes long.
+ * Returns false at the end; throws BodyException (code 413/408/502) when the
+ * body failed. On a buffered request the whole body is returned once. */
+static PHP_METHOD(Volucer_Worker_Envelope, readBody) {
+    zend_long max_bytes = 65536;
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(max_bytes)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (max_bytes < 1) {
+        zend_value_error("readBody(): Argument #1 ($maxBytes) must be greater than 0");
+        return;
+    }
+    if (!envelope_is_current(getThis()) || g_worker_body_done) {
+        RETURN_FALSE;
+    }
+    if (!g_worker_request.body_streamed) {
+        g_worker_body_done = 1;
+        RETURN_STRINGL(g_worker_request.body ? g_worker_request.body : "",
+                       g_worker_request.body_len);
+    }
+    if (!g_worker_active || !g_worker_ops || !g_worker_ops->read_body) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\Envelope::readBody() is not supported by this host");
+        return;
+    }
+    const char *data = NULL;
+    size_t len = 0;
+    int rc;
+    zend_try {
+        rc = g_worker_ops->read_body(&data, &len, (size_t)max_bytes, g_worker_ops->context);
+    } zend_catch {
+        rc = -1;
+    } zend_end_try();
+    if (rc == 1) {
+        RETURN_STRINGL(data ? data : "", data ? len : 0);
+    }
+    g_worker_body_done = 1;
+    if (rc == 0) {
+        RETURN_FALSE;
+    }
+    volucer_throw_body_exception(rc);
+}
+
 /* The raw request body: the same bytes php://input would read in per-request
- * mode, and the same bytes an adapter hands a PSR-7 stream. */
+ * mode, and the same bytes an adapter hands a PSR-7 stream. On a streamed
+ * request this drains what readBody() has not consumed yet into one string. */
 static PHP_METHOD(Volucer_Worker_Envelope, body) {
     ZEND_PARSE_PARAMETERS_NONE();
     if (!envelope_is_current(getThis())) {
         RETURN_EMPTY_STRING();
     }
-    RETURN_STRINGL(g_worker_request.body ? g_worker_request.body : "",
-                   g_worker_request.body_len);
+    if (!g_worker_request.body_streamed) {
+        RETURN_STRINGL(g_worker_request.body ? g_worker_request.body : "",
+                       g_worker_request.body_len);
+    }
+    if (g_worker_body_done || !g_worker_active || !g_worker_ops || !g_worker_ops->read_body) {
+        RETURN_EMPTY_STRING();
+    }
+    smart_str buf = {0};
+    for (;;) {
+        const char *data = NULL;
+        size_t len = 0;
+        int rc;
+        zend_try {
+            rc = g_worker_ops->read_body(&data, &len, 65536, g_worker_ops->context);
+        } zend_catch {
+            rc = -1;
+        }
+        zend_end_try();
+        if (rc == 1) {
+            if (data && len > 0) {
+                smart_str_appendl(&buf, data, len);
+            }
+            continue;
+        }
+        g_worker_body_done = 1;
+        if (rc == 0) {
+            break;
+        }
+        smart_str_free(&buf);
+        volucer_throw_body_exception(rc);
+        return;
+    }
+    if (!buf.s) {
+        RETURN_EMPTY_STRING();
+    }
+    smart_str_0(&buf);
+    RETURN_STR(buf.s);
 }
 
 /* The structured WebSocket event this request reports, or null for an ordinary
@@ -3339,6 +3554,10 @@ static PHP_METHOD(Volucer_Worker_Envelope, websocket) {
 ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_envelope_noargs, 0, 0, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_envelope_readBody, 0, 0, 0)
+    ZEND_ARG_INFO(0, maxBytes)
+ZEND_END_ARG_INFO()
+
 static const zend_function_entry vphp_envelope_methods[] = {
     PHP_ME(Volucer_Worker_Envelope, serverVars,   arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_ME(Volucer_Worker_Envelope, headers,      arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
@@ -3349,6 +3568,8 @@ static const zend_function_entry vphp_envelope_methods[] = {
     PHP_ME(Volucer_Worker_Envelope, contentType,  arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_ME(Volucer_Worker_Envelope, cookieHeader, arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_ME(Volucer_Worker_Envelope, body,         arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, bodyStreamed, arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, readBody,     arginfo_volucer_envelope_readBody, ZEND_ACC_PUBLIC)
     PHP_ME(Volucer_Worker_Envelope, websocket,    arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
@@ -3406,7 +3627,11 @@ static void worker_reset_iteration(void) {
     g_body = NULL;
     g_body_len = 0;
     g_body_pos = 0;
+    g_body_source = NULL;
+    g_body_error = 0;
     g_cookie = NULL;
+    g_worker_body_done = 0;
+    g_worker_stream_open = 0;
 
     /* Userland output buffers. A script that called ob_start() and never closed
      * it would otherwise nest one buffer deeper on every request until the
@@ -3494,9 +3719,11 @@ static PHP_FUNCTION(volucer_worker_take_request) {
     /* The state php://input, $_POST parsing and any framework reading request
      * info directly will consult. Assigned from the host's borrowed pointers,
      * which is why the ABI requires them to outlive this iteration. */
-    g_body = req.body;
-    g_body_len = req.body_len;
+    g_body = req.body_streamed ? NULL : req.body;
+    g_body_len = req.body_streamed ? 0 : req.body_len;
     g_body_pos = 0;
+    g_body_source = req.body_streamed ? &g_worker_body_source : NULL;
+    g_body_error = 0;
     g_cookie = req.cookie;
 
     SG(request_info).request_method = (char *)req.method;
@@ -3504,7 +3731,7 @@ static PHP_FUNCTION(volucer_worker_take_request) {
     SG(request_info).query_string = (char *)req.query;
     SG(request_info).content_type = req.content_type;
     SG(request_info).cookie_data = (char *)req.cookie;
-    SG(request_info).content_length = (zend_long)req.body_len;
+    SG(request_info).content_length = (zend_long)(req.body_streamed ? 0 : req.body_len);
 
     /* A fresh response is being produced, so the SAPI must not believe headers
      * already went out. php_request_startup() would have arranged this; the reset
@@ -3522,6 +3749,70 @@ static PHP_FUNCTION(volucer_worker_take_request) {
     object_init_ex(return_value, vphp_envelope_ce);
     zend_update_property_long(vphp_envelope_ce, Z_OBJ_P(return_value),
                               ZEND_STRL(VPHP_ENVELOPE_PROP), g_worker_generation);
+}
+
+/* Build the ordered header pair list from a PHP header array: a value may be a
+ * string or a list of strings, and a list becomes one header per element. */
+static uint32_t vphp_build_header_pairs(zval *headers, vphp_pair **out_pairs,
+                                        zend_string ***out_owned) {
+    uint32_t capacity = zend_hash_num_elements(Z_ARRVAL_P(headers));
+    uint32_t built = 0;
+    vphp_pair *pairs = NULL;
+    zend_string **owned = NULL;
+
+    if (capacity > 0) {
+        pairs = safe_emalloc(capacity, sizeof(*pairs), 0);
+        owned = safe_emalloc(capacity, sizeof(*owned), 0);
+
+        zend_string *key;
+        zval *val;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(headers), key, val) {
+            if (!key || ZSTR_LEN(key) == 0) {
+                continue;
+            }
+            if (Z_TYPE_P(val) == IS_ARRAY) {
+                uint32_t extra = zend_hash_num_elements(Z_ARRVAL_P(val));
+                uint32_t total = built + extra;
+                pairs = safe_erealloc(pairs, total, sizeof(*pairs), 0);
+                owned = safe_erealloc(owned, total, sizeof(*owned), 0);
+                capacity = total;
+
+                zval *item;
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
+                    if (built >= total) {
+                        break;
+                    }
+                    zend_string *value = zval_get_string(item);
+                    pairs[built].name      = ZSTR_VAL(key);
+                    pairs[built].name_len  = ZSTR_LEN(key);
+                    pairs[built].value     = ZSTR_VAL(value);
+                    pairs[built].value_len = ZSTR_LEN(value);
+                    owned[built]           = value;
+                    built++;
+                } ZEND_HASH_FOREACH_END();
+                continue;
+            }
+            zend_string *value = zval_get_string(val);
+            pairs[built].name      = ZSTR_VAL(key);
+            pairs[built].name_len  = ZSTR_LEN(key);
+            pairs[built].value     = ZSTR_VAL(value);
+            pairs[built].value_len = ZSTR_LEN(value);
+            owned[built]           = value;
+            built++;
+        } ZEND_HASH_FOREACH_END();
+    }
+
+    *out_pairs = pairs;
+    *out_owned = owned;
+    return built;
+}
+
+static void vphp_free_header_pairs(vphp_pair *pairs, zend_string **owned, uint32_t built) {
+    for (uint32_t i = 0; i < built; i++) {
+        zend_string_release(owned[i]);
+    }
+    if (owned) { efree(owned); }
+    if (pairs) { efree(pairs); }
 }
 
 /*
@@ -3553,67 +3844,15 @@ static PHP_FUNCTION(volucer_worker_send_response) {
                          "\\Volucer\\Worker\\send_response() was called with no request in flight");
         return;
     }
+    if (g_worker_stream_open) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\send_response() was called while a streamed response is open; call stream_end() first");
+        return;
+    }
 
-    /* The element count is an upper bound. A value may be a string or a list of strings: the PSR-7
-     * shape every PHP framework produces is `array<string, list<string>>`, because a field such as
-     * Set-Cookie repeats and a flat map cannot say so. A list value becomes one header per element.
-     *
-     * An entry with no string key, or a value that cannot become a string, is skipped rather than
-     * failing the whole response — the rest of the headers are still worth sending. */
-    uint32_t capacity = zend_hash_num_elements(Z_ARRVAL_P(headers));
-    uint32_t built = 0;
     vphp_pair *pairs = NULL;
     zend_string **owned = NULL;
-
-    if (capacity > 0) {
-        pairs = safe_emalloc(capacity, sizeof(*pairs), 0);
-        owned = safe_emalloc(capacity, sizeof(*owned), 0);
-
-        zend_string *key;
-        zval *val;
-        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(headers), key, val) {
-            /* A numeric-keyed entry is a list, not a header map; a header with no name cannot be
-             * sent. Skipping is louder than guessing. */
-            if (!key || ZSTR_LEN(key) == 0) {
-                continue;
-            }
-            if (Z_TYPE_P(val) == IS_ARRAY) {
-                /* A repeated field: one header per element, in order. The array is grown once for the
-                 * whole group so the pointers already stored stay valid — `safe_erealloc` may move the
-                 * block, and `owned` is what a later free needs, not an interior pointer. */
-                uint32_t extra = zend_hash_num_elements(Z_ARRVAL_P(val));
-                uint32_t total = built + extra;
-                pairs = safe_erealloc(pairs, total, sizeof(*pairs), 0);
-                owned = safe_erealloc(owned, total, sizeof(*owned), 0);
-                capacity = total;
-
-                zval *item;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                    if (built >= total) {
-                        break;
-                    }
-                    zend_string *value = zval_get_string(item);
-                    pairs[built].name      = ZSTR_VAL(key);
-                    pairs[built].name_len  = ZSTR_LEN(key);
-                    pairs[built].value     = ZSTR_VAL(value);
-                    pairs[built].value_len = ZSTR_LEN(value);
-                    owned[built]           = value;
-                    built++;
-                } ZEND_HASH_FOREACH_END();
-                continue;
-            }
-            /* zval_get_string always returns a string this call owns — the original with a reference
-             * added, or a fresh conversion — so holding it until after the callback keeps the host's
-             * borrowed pointers valid for exactly as long as the ABI allows. */
-            zend_string *value = zval_get_string(val);
-            pairs[built].name      = ZSTR_VAL(key);
-            pairs[built].name_len  = ZSTR_LEN(key);
-            pairs[built].value     = ZSTR_VAL(value);
-            pairs[built].value_len = ZSTR_LEN(value);
-            owned[built]           = value;
-            built++;
-        } ZEND_HASH_FOREACH_END();
-    }
+    uint32_t built = vphp_build_header_pairs(headers, &pairs, &owned);
 
     vphp_worker_response response;
     memset(&response, 0, sizeof(response));
@@ -3637,11 +3876,142 @@ static PHP_FUNCTION(volucer_worker_send_response) {
         /* Nothing to undo: the response is delivered either way. */
     } zend_end_try();
 
-    for (uint32_t i = 0; i < built; i++) {
-        zend_string_release(owned[i]);
+    vphp_free_header_pairs(pairs, owned, built);
+}
+
+/*
+ * \Volucer\Worker\stream_begin(int $status, array $headers): bool
+ *
+ * Open a streamed response. Returns true when the host relays the chunks as
+ * they arrive, false when the host will buffer the whole body (relay policy
+ * refused) — stream_write()/stream_end() are still used the same way.
+ */
+static PHP_FUNCTION(volucer_worker_stream_begin) {
+    zend_long status = 200;
+    zval *headers = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_LONG(status)
+        Z_PARAM_ARRAY(headers)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!g_worker_active || !g_worker_ops || !g_worker_ops->open_response
+        || !g_worker_ops->write_response_chunk || !g_worker_ops->end_response) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_begin() is not supported outside a worker lane");
+        return;
     }
-    if (owned) { efree(owned); }
-    if (pairs) { efree(pairs); }
+    if (!g_worker_in_flight) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_begin() was called with no request in flight");
+        return;
+    }
+    if (g_worker_stream_open) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_begin() was called while a streamed response is already open");
+        return;
+    }
+
+    vphp_pair *pairs = NULL;
+    zend_string **owned = NULL;
+    uint32_t built = vphp_build_header_pairs(headers, &pairs, &owned);
+
+    int rc;
+    /* Guarded: the callback may not unwind, and a host that throws must not
+     * be mistaken for the script bailing. */
+    zend_try {
+        rc = g_worker_ops->open_response((int)status, pairs, built, g_worker_ops->context);
+    } zend_catch {
+        rc = -1;
+    }
+    zend_end_try();
+
+    vphp_free_header_pairs(pairs, owned, built);
+
+    if (rc < 0) {
+        zend_throw_exception(spl_ce_RuntimeException,
+                             "the host refused to start the streamed response", 0);
+        return;
+    }
+    g_worker_stream_open = 1;
+    RETURN_BOOL(rc == 1);
+}
+
+/*
+ * \Volucer\Worker\stream_write(string $chunk): bool
+ *
+ * Write one chunk to the open streamed response. Returns false when the client
+ * is gone and the caller should stop producing.
+ */
+static PHP_FUNCTION(volucer_worker_stream_write) {
+    zend_string *chunk = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_STR(chunk)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!g_worker_active || !g_worker_ops || !g_worker_ops->write_response_chunk) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_write() is not supported outside a worker lane");
+        return;
+    }
+    if (!g_worker_stream_open) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_write() was called with no streamed response open");
+        return;
+    }
+
+    int rc;
+    zend_try {
+        rc = g_worker_ops->write_response_chunk(ZSTR_VAL(chunk), ZSTR_LEN(chunk),
+                                                g_worker_ops->context);
+    } zend_catch {
+        rc = -1;
+    }
+    zend_end_try();
+
+    if (rc < 0) {
+        zend_throw_exception(spl_ce_RuntimeException,
+                             "writing a chunk of the streamed response failed", 0);
+        return;
+    }
+    RETURN_BOOL(rc == 1);
+}
+
+/*
+ * \Volucer\Worker\stream_end(bool $complete = true): void
+ *
+ * Finish the streamed response. complete = false marks it truncated, which
+ * closes the client connection without a clean end.
+ */
+static PHP_FUNCTION(volucer_worker_stream_end) {
+    bool complete = 1;
+
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_BOOL(complete)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!g_worker_active || !g_worker_ops || !g_worker_ops->end_response) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_end() is not supported outside a worker lane");
+        return;
+    }
+    if (!g_worker_stream_open) {
+        zend_throw_error(NULL,
+                         "\\Volucer\\Worker\\stream_end() was called with no streamed response open");
+        return;
+    }
+
+    g_worker_stream_open = 0;
+    g_worker_in_flight = 0;
+
+    zend_try {
+        g_worker_ops->end_response(complete ? 1 : 0, g_worker_ops->context);
+    } zend_catch {
+        /* Nothing to undo: the response is finished either way. */
+    }
+    zend_end_try();
 }
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_take_request, 0, 0, 0)
@@ -3651,6 +4021,19 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_send_response, 0, 0, 3)
     ZEND_ARG_INFO(0, status)
     ZEND_ARG_INFO(0, headers)
     ZEND_ARG_INFO(0, body)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_stream_begin, 0, 0, 2)
+    ZEND_ARG_INFO(0, status)
+    ZEND_ARG_INFO(0, headers)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_stream_write, 0, 0, 1)
+    ZEND_ARG_INFO(0, chunk)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_worker_stream_end, 0, 0, 0)
+    ZEND_ARG_INFO(0, complete)
 ZEND_END_ARG_INFO()
 
 /* The free functions. The fully-qualified name is required: a namespaced function
@@ -3664,6 +4047,15 @@ static const zend_function_entry vphp_worker_functions[] = {
     ZEND_NS_NAMED_FE("Volucer\\Worker", send_response,
                      ZEND_FN(volucer_worker_send_response),
                      arginfo_volucer_worker_send_response)
+    ZEND_NS_NAMED_FE("Volucer\\Worker", stream_begin,
+                     ZEND_FN(volucer_worker_stream_begin),
+                     arginfo_volucer_worker_stream_begin)
+    ZEND_NS_NAMED_FE("Volucer\\Worker", stream_write,
+                     ZEND_FN(volucer_worker_stream_write),
+                     arginfo_volucer_worker_stream_write)
+    ZEND_NS_NAMED_FE("Volucer\\Worker", stream_end,
+                     ZEND_FN(volucer_worker_stream_end),
+                     arginfo_volucer_worker_stream_end)
     PHP_FE_END
 };
 
@@ -3698,6 +4090,12 @@ static PHP_MINIT_FUNCTION(volucer_worker) {
      * cannot hold a refcounted value. */
     zend_declare_property_null(vphp_envelope_ce, ZEND_STRL(VPHP_ENVELOPE_PROP),
                                ZEND_ACC_PRIVATE);
+
+    INIT_NS_CLASS_ENTRY(ce, "Volucer\\Worker", "BodyException", NULL);
+    vphp_body_exception_ce = zend_register_internal_class_ex(&ce, spl_ce_RuntimeException);
+    if (!vphp_body_exception_ce) {
+        return FAILURE;
+    }
 
     return SUCCESS;
 }
@@ -3866,6 +4264,8 @@ VPHP_API int vphp_worker_run(const char *entrypoint, const vphp_worker_ops *ops)
     worker_reset_iteration();
     g_worker_ops = ops;
     g_worker_generation = 0;
+    g_worker_body_source.read_body = vphp_worker_body_read;
+    g_worker_body_source.context = NULL;
 
     /* The request the entrypoint lives in. SG(request_info) is deliberately almost
      * empty: the boot section is not an HTTP request, and a framework that reads
@@ -3922,7 +4322,15 @@ VPHP_API int vphp_worker_run(const char *entrypoint, const vphp_worker_ops *ops)
     /* A request the script never answered. The host synthesizes a 500 for it;
      * nothing is sent from here, because the lane is ending and inventing a
      * response from whatever the capture buffer holds would deliver a body the
-     * script never produced. */
+     * script never produced. A stream left open is truncated explicitly so the
+     * host does not wait for the next lane event to end it. */
+    if (g_worker_stream_open && g_worker_ops && g_worker_ops->end_response) {
+        g_worker_stream_open = 0;
+        zend_try {
+            g_worker_ops->end_response(0, g_worker_ops->context);
+        } zend_catch {
+        } zend_end_try();
+    }
     g_worker_in_flight = 0;
 
     g_worker_active = 0;

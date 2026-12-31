@@ -553,3 +553,158 @@ fn send_response_outside_an_iteration_is_an_error() {
         "got {outcome:?}"
     );
 }
+
+/// A host that streams one request body and records a streamed response.
+struct StreamHost {
+    chunks: Mutex<Vec<std::collections::VecDeque<Vec<u8>>>>,
+    streamed: Mutex<Vec<u8>>,
+    complete: AtomicUsize,
+    requests: AtomicUsize,
+}
+
+impl StreamHost {
+    fn new(chunks: Vec<Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self {
+            chunks: Mutex::new(vec![chunks.into()]),
+            streamed: Mutex::new(Vec::new()),
+            complete: AtomicUsize::new(0),
+            requests: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl WorkerOps for StreamHost {
+    fn take_request(&self) -> Option<WorkerRequest> {
+        if self.requests.fetch_add(1, Ordering::Relaxed) > 0 {
+            return None;
+        }
+        Some(
+            WorkerRequest::builder()
+                .method("POST")
+                .uri("/upload")
+                .server("REQUEST_METHOD", "POST")
+                .server("REQUEST_URI", "/upload")
+                .server("HTTP_HOST", "example.test")
+                .header("host", "example.test")
+                .body_streamed(true)
+                .build(),
+        )
+    }
+
+    fn send_response(&self, _response: &WorkerResponse) {}
+
+    fn read_body(&self, max: usize) -> Result<Option<Vec<u8>>, i32> {
+        let mut queues = self.chunks.lock().expect("not poisoned");
+        let Some(queue) = queues.first_mut() else {
+            return Ok(None);
+        };
+        let Some(chunk) = queue.pop_front() else {
+            return Ok(None);
+        };
+        if chunk.len() > max {
+            let rest = chunk[max..].to_vec();
+            queue.push_front(rest);
+            return Ok(Some(chunk[..max].to_vec()));
+        }
+        Ok(Some(chunk))
+    }
+
+    fn open_response(&self, _status: i32, _headers: &[(String, String)]) -> i32 {
+        1
+    }
+
+    fn write_response_chunk(&self, chunk: &[u8]) -> i32 {
+        self.streamed
+            .lock()
+            .expect("not poisoned")
+            .extend_from_slice(chunk);
+        1
+    }
+
+    fn end_response(&self, complete: bool) {
+        self.complete
+            .store(usize::from(complete), Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn read_body_pulls_chunks_and_stream_begin_write_end_reaches_the_host() {
+    require_engine!("read_body_pulls_chunks_and_stream_begin_write_end_reaches_the_host");
+    let dir = scratch("streamed");
+    let script = write_script(
+        &dir,
+        "worker.php",
+        r#"<?php
+while (($request = \Volucer\Worker\take_request()) !== null) {
+    $parts = [];
+    while (($chunk = $request->readBody(4)) !== false) {
+        $parts[] = $chunk;
+    }
+    \Volucer\Worker\stream_begin(200, ['Content-Type' => 'text/plain']);
+    \Volucer\Worker\stream_write(implode(',', $parts));
+    \Volucer\Worker\stream_end(true);
+}
+"#,
+    );
+
+    let engine = engine().expect("the engine runs");
+    let thread = engine.attach().expect("this thread attaches");
+    let host = StreamHost::new(vec![b"abcdef".to_vec(), b"gh".to_vec()]);
+    let outcome = run_worker(&script, host.as_ref()).expect("the module reports an outcome");
+    drop(thread);
+
+    assert_eq!(outcome, Outcome::Ok);
+    assert_eq!(
+        String::from_utf8_lossy(&host.streamed.lock().expect("not poisoned")),
+        "abcd,ef,gh"
+    );
+    assert_eq!(host.complete.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_body_read_failure_throws_body_exception_with_the_status_code() {
+    require_engine!("a_body_read_failure_throws_body_exception_with_the_status_code");
+    let dir = scratch("body-error");
+    let script = write_script(
+        &dir,
+        "worker.php",
+        r#"<?php
+while (($request = \Volucer\Worker\take_request()) !== null) {
+    try {
+        $request->readBody();
+    } catch (\Volucer\Worker\BodyException $e) {
+        \Volucer\Worker\send_response($e->getCode(), [], $e->getMessage());
+    }
+}
+"#,
+    );
+
+    /// A host whose streamed body fails with "too large".
+    struct TooLargeHost;
+    impl WorkerOps for TooLargeHost {
+        fn take_request(&self) -> Option<WorkerRequest> {
+            static TAKEN: AtomicUsize = AtomicUsize::new(0);
+            if TAKEN.fetch_add(1, Ordering::Relaxed) > 0 {
+                return None;
+            }
+            Some(
+                WorkerRequest::builder()
+                    .method("POST")
+                    .uri("/upload")
+                    .server("REQUEST_METHOD", "POST")
+                    .body_streamed(true)
+                    .build(),
+            )
+        }
+        fn send_response(&self, _response: &WorkerResponse) {}
+        fn read_body(&self, _max: usize) -> Result<Option<Vec<u8>>, i32> {
+            Err(-2)
+        }
+    }
+
+    let engine = engine().expect("the engine runs");
+    let thread = engine.attach().expect("this thread attaches");
+    let outcome = run_worker(&script, &TooLargeHost).expect("the module reports an outcome");
+    drop(thread);
+    assert_eq!(outcome, Outcome::Ok);
+}

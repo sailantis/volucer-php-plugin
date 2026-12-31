@@ -19,7 +19,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use volucer_php_ffi::{require_engine_or_skip, Engine, Error, Outcome, Request, Response, LINKED};
+use volucer_php_ffi::{
+    execute_attached_streaming, require_engine_or_skip, BodySource, Engine, Error, Outcome,
+    Request, Response, LINKED,
+};
 
 /// The process-wide engine, started by the first test that needs it and never stopped.
 ///
@@ -1225,4 +1228,156 @@ echo "body";
         "finish_request is idempotent once no request is open"
     );
     drop(thread);
+}
+
+/// A streamed request body backed by an in-memory buffer.
+struct StreamBody {
+    bytes: Vec<u8>,
+    offset: usize,
+    error: Option<i32>,
+}
+
+impl StreamBody {
+    fn new(bytes: &[u8]) -> Self {
+        Self {
+            bytes: bytes.to_vec(),
+            offset: 0,
+            error: None,
+        }
+    }
+
+    fn failing(code: i32) -> Self {
+        Self {
+            bytes: Vec::new(),
+            offset: 0,
+            error: Some(code),
+        }
+    }
+}
+
+unsafe extern "C" fn stream_body_read(
+    buffer: *mut std::ffi::c_char,
+    count: usize,
+    context: *mut std::ffi::c_void,
+) -> std::ffi::c_long {
+    if buffer.is_null() || context.is_null() {
+        return -1;
+    }
+    // SAFETY: `context` is the `StreamBody` kept alive for the call.
+    let body = unsafe { &mut *context.cast::<StreamBody>() };
+    if let Some(code) = body.error {
+        return code as std::ffi::c_long;
+    }
+    let remaining = body.bytes.len().saturating_sub(body.offset);
+    let take = remaining.min(count);
+    if take == 0 {
+        return 0;
+    }
+    // SAFETY: `buffer` is writable for `count` bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
+    out[..take].copy_from_slice(&body.bytes[body.offset..body.offset + take]);
+    body.offset += take;
+    take as std::ffi::c_long
+}
+
+#[test]
+fn a_streamed_multipart_body_uses_the_native_upload_api() {
+    if !LINKED {
+        require_engine_or_skip("a_streamed_multipart_body_uses_the_native_upload_api");
+        return;
+    }
+    if !engine_is_thread_safe() {
+        eprintln!("skip a_streamed_multipart_body_uses_the_native_upload_api: needs a ZTS engine");
+        return;
+    }
+    let dir = scratch("streamed-multipart");
+    let script = write(
+        &dir,
+        "upload.php",
+        r#"<?php
+$target = sys_get_temp_dir() . '/vphp-upload-' . getmypid() . '.txt';
+$ok = isset($_FILES['doc']) && $_FILES['doc']['error'] === UPLOAD_ERR_OK && is_uploaded_file($_FILES['doc']['tmp_name']);
+$moved = $ok && move_uploaded_file($_FILES['doc']['tmp_name'], $target);
+echo json_encode(['field' => $_POST['field'] ?? null, 'ok' => $ok, 'moved' => $moved, 'size' => $_FILES['doc']['size'] ?? null]);
+if ($moved) { @unlink($target); }
+"#,
+    );
+
+    const CONTENT_TYPE: &str = "multipart/form-data; boundary=----vphpboundary";
+    let body = concat!(
+        "------vphpboundary\r\n",
+        "Content-Disposition: form-data; name=\"field\"\r\n\r\n",
+        "value\r\n",
+        "------vphpboundary\r\n",
+        "Content-Disposition: form-data; name=\"doc\"; filename=\"note.txt\"\r\n",
+        "Content-Type: text/plain\r\n\r\n",
+        "hello upload\r\n",
+        "------vphpboundary--\r\n"
+    );
+
+    for content_length in [body.len() as i64, -1] {
+        let mut state = StreamBody::new(body.as_bytes());
+        let source = BodySource {
+            read_body: Some(stream_body_read),
+            context: (&mut state as *mut StreamBody).cast(),
+        };
+        let request = Request {
+            method: "POST",
+            uri: "/upload.php",
+            query_string: "",
+            content_type: Some(CONTENT_TYPE),
+            cookie: None,
+            body: &[],
+            server: vec![("REQUEST_METHOD", "POST"), ("CONTENT_TYPE", CONTENT_TYPE)],
+            timeout: None,
+        };
+        let thread = engine().attach().expect("thread attaches");
+        let response = execute_attached_streaming(&script, &request, content_length, &source)
+            .expect("the request runs");
+        drop(thread);
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8_lossy(&response.body);
+        assert!(text.contains(r#""field":"value""#), "got {text}");
+        assert!(text.contains(r#""ok":true"#), "got {text}");
+        assert!(text.contains(r#""moved":true"#), "got {text}");
+        assert!(text.contains(r#""size":12"#), "got {text}");
+    }
+}
+
+#[test]
+fn a_body_read_error_is_a_413_without_running_the_script() {
+    if !LINKED {
+        require_engine_or_skip("a_body_read_error_is_a_413_without_running_the_script");
+        return;
+    }
+    if !engine_is_thread_safe() {
+        eprintln!("skip a_body_read_error_is_a_413_without_running_the_script: needs a ZTS engine");
+        return;
+    }
+    let dir = scratch("streamed-body-error");
+    let script = write(&dir, "upload.php", "<?php echo 'the script ran';");
+    let mut state = StreamBody::failing(-2);
+    let source = BodySource {
+        read_body: Some(stream_body_read),
+        context: (&mut state as *mut StreamBody).cast(),
+    };
+    const CONTENT_TYPE: &str = "multipart/form-data; boundary=----vphpboundary";
+    let request = Request {
+        method: "POST",
+        uri: "/upload.php",
+        query_string: "",
+        content_type: Some(CONTENT_TYPE),
+        cookie: None,
+        body: &[],
+        server: vec![("REQUEST_METHOD", "POST"), ("CONTENT_TYPE", CONTENT_TYPE)],
+        timeout: None,
+    };
+    let thread = engine().attach().expect("thread attaches");
+    let response =
+        execute_attached_streaming(&script, &request, -1, &source).expect("the request runs");
+    drop(thread);
+    assert_eq!(response.status, 413);
+    assert_eq!(response.outcome, Outcome::BodyError);
+    let text = String::from_utf8_lossy(&response.body);
+    assert!(!text.contains("the script ran"), "got {text}");
 }

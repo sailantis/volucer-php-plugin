@@ -68,7 +68,11 @@ typedef enum {
      * one output buffer and one set of SAPI globals between lanes — which corrupts
      * responses intermittently rather than failing. A host must treat this as a
      * startup error it can report, never as a retry. */
-    VPHP_THREAD_TAKEN = -8
+    VPHP_THREAD_TAKEN = -8,
+    /* The streamed request body failed (too large, timed out, read error)
+     * before the script could use it. vphp_body_error_status() carries 413,
+     * 408 or 502. */
+    VPHP_BODY_ERROR = -9
 } vphp_outcome;
 
 /* One HTTP request, borrowed by the engine for the duration of the request.
@@ -98,7 +102,20 @@ typedef struct {
     /* Wall-clock budget for the script. <= 0 means no limit, matching PHP's
      * own max_execution_time=0. */
     long timeout_seconds;
+    /* Non-zero when the body is pulled from the vphp_body_source passed to
+     * vphp_execute_streaming(); body/body_len are then ignored.
+     * content_length is the client-declared length, or -1 when unknown. */
+    int body_streamed;
+    long long content_length;
 } vphp_request_info;
+
+/* A request body pulled in chunks instead of supplied as a buffer. Fills up to
+ * `count` bytes: > 0 bytes read, 0 end, -2 too large, -3 timed out, -1 read
+ * error. May block; must not unwind. */
+typedef struct {
+    long (*read_body)(char *buffer, size_t count, void *context);
+    void *context;
+} vphp_body_source;
 
 /* Receives PHP's error log lines. Called from inside PHP, so it must not call
  * back into PHP and must not unwind. */
@@ -231,6 +248,17 @@ VPHP_API int vphp_request_finish(void);
 /* Begin + execute, for a host with nothing to interleave. */
 VPHP_API int vphp_execute(const char *filename, const vphp_request_info *info);
 
+/* Begin + execute with the request body pulled through `source`. Returns
+ * VPHP_BODY_ERROR when the body fails; vphp_body_error_status() then carries
+ * the HTTP status (413 / 408 / 502). */
+VPHP_API int vphp_execute_streaming(const char *filename,
+                                    const vphp_request_info *info,
+                                    const vphp_body_source *source);
+
+/* The HTTP status for the last VPHP_BODY_ERROR on this thread (413 too large,
+ * 408 timed out, 502 read error), or 0 when none. */
+VPHP_API int vphp_body_error_status(void);
+
 /* -------------------------------------------------------------------------
  * Worker mode
  *
@@ -270,6 +298,7 @@ typedef struct {
     unsigned long long ws_connection;
     int ws_kind;
     int ws_binary;
+    int body_streamed;
 } vphp_worker_request;
 
 /* One response a worker lane produced. `headers` is an array of pairs, in the
@@ -283,11 +312,23 @@ typedef struct {
     size_t body_len;
 } vphp_worker_response;
 
-/* The host's side of the exchange. Both callbacks are required. */
+/* The host's side of the exchange. Both callbacks are required; the streaming
+ * callbacks are optional and only called when a host fills them. */
 typedef struct {
     int (*take_request)(vphp_worker_request *out, void *context);
     void (*send_response)(const vphp_worker_response *response, void *context);
     void *context;
+    /* 1 chunk of at most `max` bytes, 0 end, -2 too large, -3 timed out, -1
+     * error; valid until the next read_body / send_response / end_response on
+     * this lane. */
+    int (*read_body)(const char **data, size_t *len, size_t max, void *context);
+    /* 1 streamed, 0 host buffers the body, negative on error. */
+    int (*open_response)(int status, const vphp_pair *headers, size_t header_count,
+                         void *context);
+    /* 1 written, 0 receiver gone, negative on error. */
+    int (*write_response_chunk)(const char *data, size_t len, void *context);
+    /* Called once after open_response(); complete = 0 truncates. */
+    void (*end_response)(int complete, void *context);
 } vphp_worker_ops;
 
 /* Boot `entrypoint` once inside a resident request and run this lane's loop.

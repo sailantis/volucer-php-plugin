@@ -486,6 +486,9 @@ fn serve_connection_resident(
         crate::Outcome::Timeout => Err(std::io::Error::other(
             "the resident entrypoint timed out; this lane cannot continue and the child retires",
         )),
+        crate::Outcome::BodyError => Err(std::io::Error::other(
+            "the resident entrypoint's request body failed; the child retires",
+        )),
     }
 }
 
