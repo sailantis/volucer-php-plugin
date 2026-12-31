@@ -103,7 +103,9 @@ impl<R: Read, W: Write> RuntimeChannel<R, W> {
 
         let answer = HelloAck {
             protocol_version: PROTOCOL_VERSION,
-            no_checksum: hello.no_checksum,
+            // Intersection of the client's offer and what the caller's ack allows: a runtime that
+            // wants checksums required cannot have them switched off by the client alone.
+            no_checksum: ack.no_checksum && hello.no_checksum,
             ..ack.clone()
         };
         let encoded = answer.encode()?;

@@ -204,7 +204,7 @@ impl<R: Read, W: Write> LanguageChannel<R, W> {
         let mut have_head = false;
 
         loop {
-            let (header, payload) = self.read_message()?;
+            let (header, payload) = self.read_frame()?;
             match header.message_type {
                 MessageType::Response => {
                     self.check_request_id(request_id, header.request_id)?;
@@ -222,6 +222,11 @@ impl<R: Read, W: Write> LanguageChannel<R, W> {
                 }
                 MessageType::End => {
                     self.check_request_id(request_id, header.request_id)?;
+                    if !have_head {
+                        return Err(ProtocolError::Remote {
+                            message: format!("request {request_id} ended before its response head"),
+                        });
+                    }
                     response.end = RequestEnd::decode(&payload)?;
                     check_declared_length(&response.head, response.body.len())?;
                     return Ok(response);
@@ -266,12 +271,14 @@ impl<R: Read, W: Write> LanguageChannel<R, W> {
                     self.check_request_id(request_id, header.request_id)?;
                     let response_head = ResponseHead::decode(&payload)?;
                     if header.flags & flags::STREAMED == 0 {
-                        let (body, end) = self.collect_body(request_id)?;
-                        check_declared_length(&response_head, body.len())?;
+                        let body = self.collect_body(request_id)?;
+                        logs.extend(body.logs);
+                        metrics.extend(body.metrics);
+                        check_declared_length(&response_head, body.body.len())?;
                         return Ok(StreamedResponse::Buffered(WorkerResponse {
                             head: response_head,
-                            body,
-                            end,
+                            body: body.body,
+                            end: body.end,
                             logs,
                             metrics,
                         }));
@@ -384,7 +391,16 @@ impl<R: Read, W: Write> LanguageChannel<R, W> {
         let request_id = self.take_request_id();
         let payload = head.encode()?;
         self.send_json(MessageType::Request, request_id, &payload)?;
-        self.send_body(request_id, body)?;
+        if body.is_empty() && head.body_len.is_none() {
+            // A streamed body ends at the LAST frame, so an empty one still needs the frame or the
+            // runtime waits for a body that never comes.
+            let mut header = Header::new(MessageType::Body, request_id, &[], self.checksum);
+            header.flags |= flags::LAST;
+            write_frame(&mut self.writer, header, &[])?;
+            self.writer.flush()?;
+        } else {
+            self.send_body(request_id, body)?;
+        }
         Ok(request_id)
     }
 
@@ -478,14 +494,19 @@ impl<R: Read, W: Write> LanguageChannel<R, W> {
         Ok((header, payload))
     }
 
-    fn collect_body(&mut self, request_id: u32) -> Result<(Vec<u8>, RequestEnd)> {
-        let mut body = Vec::new();
+    fn collect_body(&mut self, request_id: u32) -> Result<CollectedBody> {
+        let mut collected = CollectedBody::default();
         loop {
-            let (header, payload) = self.read_message()?;
+            let (header, payload) = self.read_frame()?;
             self.check_request_id(request_id, header.request_id)?;
             match header.message_type {
-                MessageType::Body => body.extend_from_slice(&payload),
-                MessageType::End => return Ok((body, RequestEnd::decode(&payload)?)),
+                MessageType::Body => collected.body.extend_from_slice(&payload),
+                MessageType::End => {
+                    collected.end = RequestEnd::decode(&payload)?;
+                    return Ok(collected);
+                }
+                MessageType::Log => collected.logs.push(LogRecord::decode(&payload)?),
+                MessageType::Metric => collected.metrics.push(MetricRecord::decode(&payload)?),
                 MessageType::Error => {
                     let error = ErrorReport::decode(&payload)?;
                     return Err(ProtocolError::Remote {
@@ -496,6 +517,15 @@ impl<R: Read, W: Write> LanguageChannel<R, W> {
             }
         }
     }
+}
+
+/// What remains of a buffered response once its head has been read.
+#[derive(Default)]
+struct CollectedBody {
+    body: Vec<u8>,
+    end: RequestEnd,
+    logs: Vec<LogRecord>,
+    metrics: Vec<MetricRecord>,
 }
 
 /// Reject a response whose body does not match its declaration.
@@ -636,13 +666,14 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        let (body, end) = channel.collect_body(1).unwrap();
-        assert_eq!(body, b"hello");
-        assert!(end.keep_alive);
+        let collected = channel.collect_body(1).unwrap();
+        assert_eq!(collected.body, b"hello");
+        assert!(collected.end.keep_alive);
+        assert!(collected.logs.is_empty() && collected.metrics.is_empty());
     }
 
     #[test]
-    fn telemetry_between_frames_does_not_derail_a_body_read() {
+    fn telemetry_between_frames_is_collected_not_dropped() {
         let log = LogRecord {
             level: 3,
             message: "between".into(),
@@ -655,8 +686,20 @@ mod tests {
             (MessageType::Body, 0, b"ab".to_vec()),
             (MessageType::End, 0, RequestEnd::default().encode().unwrap()),
         ]);
-        let (body, _end) = channel.collect_body(1).unwrap();
-        assert_eq!(body, b"ab");
+        let collected = channel.collect_body(1).unwrap();
+        assert_eq!(collected.body, b"ab");
+        assert_eq!(collected.logs.len(), 1);
+        assert_eq!(collected.logs[0].message, "between");
+    }
+
+    #[test]
+    fn an_end_before_the_response_head_is_refused() {
+        let mut channel =
+            reading(&[(MessageType::End, 0, RequestEnd::default().encode().unwrap())]);
+        assert!(matches!(
+            channel.request(&head(), &[]).unwrap_err(),
+            ProtocolError::Remote { .. }
+        ));
     }
 
     #[test]

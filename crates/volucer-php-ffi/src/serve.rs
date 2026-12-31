@@ -73,7 +73,7 @@ use volucer_worker::{
     LogRecord, MessageType, RequestEnd, RequestHeader, ResponseHead, PROTOCOL_VERSION,
 };
 
-use crate::{Engine, Handle, Request, Thread};
+use crate::{header_value, server_header_name, split_uri, Engine, Handle, Request, Thread};
 
 /// Whether a child serves requests by re-entering PHP once per request or by holding one resident
 /// request for the life of its connection.
@@ -583,10 +583,8 @@ impl crate::WorkerOps for ResidentLane<'_> {
         // the first thing a lane must do is answer `HELLO`, and PHP has already been entered by the
         // time this is called. Doing it before `run_worker` would fork a child that has handshaken and
         // cannot yet serve, which is a slot the server believes is ready.
-        if !state.handshaken {
-            if !self.handshake(&mut state) {
-                return None;
-            }
+        if !state.handshaken && !self.handshake(&mut state) {
+            return None;
         }
         // **Cloned out of the state, deliberately.** Holding a borrow of `state.stream` across this
         // loop would conflict with every later `state.in_flight = …` and with `fail(&mut state, …)`,
@@ -623,10 +621,7 @@ impl crate::WorkerOps for ResidentLane<'_> {
                         }
                         Err(_) => return None,
                     };
-                    let request = match self.build(&head, body) {
-                        Some(request) => request,
-                        None => return None,
-                    };
+                    let request = self.build(&head, body)?;
                     state.in_flight = header.request_id;
                     return Some(request);
                 }
@@ -722,11 +717,11 @@ impl crate::WorkerOps for ResidentLane<'_> {
             log: String::new(),
             had_fatal: false,
         };
-        let _ = write_response(&mut writer, request_id, Ok(built), Checksum::Required);
+        let _ = write_response(&mut writer, request_id, Ok(built), Checksum::Required, keep);
         // The supervisor may not reuse this connection past `max_requests`, so the lane ends and the
         // master forks a warm replacement on the next accept. Dropping the stream is how that is said;
-        // `keep_alive` in the frame above already told the client not to expect more. The writer is
-        // released first so `state` is free to mutate here — the clone above exists for exactly that.
+        // `keep_alive` in the frame above (`keep`) also told the client not to expect more. The writer
+        // is released first so `state` is free to mutate here — the clone above exists for exactly that.
         drop(writer);
         if !keep {
             state.stream = None;
@@ -754,11 +749,11 @@ impl ResidentLane<'_> {
             return false;
         };
         if header.message_type != MessageType::Hello {
-            let _ = write_error(&mut writer, "expected HELLO", self.config);
+            let _ = write_error(&mut writer, "expected HELLO");
             return false;
         }
         let Ok(hello) = Json::decode::<Hello>(&payload) else {
-            let _ = write_error(&mut writer, "HELLO: malformed", self.config);
+            let _ = write_error(&mut writer, "HELLO: malformed");
             return false;
         };
         if hello.protocol_version != PROTOCOL_VERSION {
@@ -768,7 +763,6 @@ impl ResidentLane<'_> {
                     "protocol version {} is not {PROTOCOL_VERSION}",
                     hello.protocol_version
                 ),
-                self.config,
             );
             return false;
         }
@@ -807,7 +801,6 @@ impl ResidentLane<'_> {
         true
     }
 
-    /// Answer one request that could not be turned into a PHP request, without ending the lane.
     /// Answer one request that could not be turned into a PHP request, without ending the lane.
     ///
     /// Takes the stream rather than the state so a caller holding `&mut ResidentState` (to record
@@ -850,7 +843,10 @@ impl ResidentLane<'_> {
         // `$_SERVER` carries them for code that reads it, and the builder's own list is what the module
         // turns back into request headers.
         for (name, value) in &head.headers {
-            builder = builder.server(name, value).header(name, value);
+            // `$_SERVER` gets PHP's `HTTP_*` names; the header list keeps the raw ones.
+            builder = builder
+                .server(&server_header_name(name), value)
+                .header(name, value);
         }
         Some(builder.build())
     }
@@ -886,11 +882,11 @@ pub fn serve_connection(
         return Ok(());
     };
     if header.message_type != MessageType::Hello {
-        return write_error(&mut writer, "expected HELLO", config);
+        return write_error(&mut writer, "expected HELLO");
     }
     let hello: Hello = match Json::decode(&payload) {
         Ok(hello) => hello,
-        Err(err) => return write_error(&mut writer, &format!("HELLO: {err}"), config),
+        Err(err) => return write_error(&mut writer, &format!("HELLO: {err}")),
     };
     if hello.protocol_version != PROTOCOL_VERSION {
         return write_error(
@@ -899,7 +895,6 @@ pub fn serve_connection(
                 "protocol version {} is not {PROTOCOL_VERSION}",
                 hello.protocol_version
             ),
-            config,
         );
     }
 
@@ -926,7 +921,7 @@ pub fn serve_connection(
     ack.boot_id = boot;
     let payload = match Json::encode(&ack) {
         Ok(payload) => payload,
-        Err(err) => return write_error(&mut writer, &format!("HELLO_ACK: {err}"), config),
+        Err(err) => return write_error(&mut writer, &format!("HELLO_ACK: {err}")),
     };
     write_message(&mut writer, MessageType::HelloAck, 0, &payload, checksum, 0)?;
 
@@ -939,21 +934,19 @@ pub fn serve_connection(
             MessageType::Request => {
                 let head: RequestHeader = match Json::decode(&payload) {
                     Ok(head) => head,
-                    Err(err) => {
-                        return write_error(&mut writer, &format!("REQUEST: {err}"), config)
-                    }
+                    Err(err) => return write_error(&mut writer, &format!("REQUEST: {err}")),
                 };
                 let body = match read_body(&mut reader, &head, checksum)? {
                     Ok(body) => body,
-                    Err(reason) => return write_error(&mut writer, &reason, config),
+                    Err(reason) => return write_error(&mut writer, &reason),
                 };
 
                 let response = execute(thread, &head, &body, config);
                 let request_id = header.request_id;
-                write_response(&mut writer, request_id, response, checksum)?;
-
                 served += 1;
-                if config.max_requests.is_some_and(|limit| served >= limit) {
+                let retire = config.max_requests.is_some_and(|limit| served >= limit);
+                write_response(&mut writer, request_id, response, checksum, !retire)?;
+                if retire {
                     // The client drains after a bounded number of requests; ending the connection is
                     // how this child retires, and the master forks a fresh one on the next accept.
                     return Ok(());
@@ -968,9 +961,7 @@ pub fn serve_connection(
             MessageType::Control => {
                 let control: Control = match Json::decode(&payload) {
                     Ok(control) => control,
-                    Err(err) => {
-                        return write_error(&mut writer, &format!("CONTROL: {err}"), config)
-                    }
+                    Err(err) => return write_error(&mut writer, &format!("CONTROL: {err}")),
                 };
                 // Acknowledge before acting: the client's `drain()` waits for `CONTROL_ACK`, so a
                 // worker that exited first would look like a crash rather than a retirement.
@@ -1004,7 +995,6 @@ pub fn serve_connection(
                 return write_error(
                     &mut writer,
                     &format!("a worker connection cannot accept {name}"),
-                    config,
                 );
             }
         }
@@ -1031,7 +1021,14 @@ fn execute(
     let content_type = header_value(&head.headers, "content-type");
     let cookie = header_value(&head.headers, "cookie");
 
-    let mut server: Vec<(&str, &str)> = Vec::with_capacity(head.headers.len() + 4);
+    // `$_SERVER` names are `HTTP_*` (PHP's convention), while `head.headers` carries the raw
+    // header names.
+    let header_names: Vec<String> = head
+        .headers
+        .iter()
+        .map(|(name, _)| server_header_name(name))
+        .collect();
+    let mut server: Vec<(&str, &str)> = Vec::with_capacity(head.headers.len() + 5);
     server.push(("REQUEST_METHOD", head.method.as_str()));
     server.push(("REQUEST_URI", head.uri.as_str()));
     server.push(("SERVER_PROTOCOL", "HTTP/1.1"));
@@ -1044,7 +1041,8 @@ fn execute(
     server.extend(
         head.headers
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
+            .zip(&header_names)
+            .map(|((_, value), name)| (name.as_str(), value.as_str())),
     );
 
     thread
@@ -1084,6 +1082,8 @@ fn write_response<W: Write>(
     request_id: u32,
     response: Result<crate::Response, String>,
     checksum: Checksum,
+    // The caller's own decision (e.g. `max_requests` reached), ANDed with the response's outcome.
+    may_keep_alive: bool,
 ) -> std::io::Result<()> {
     let response = match response {
         Ok(response) => response,
@@ -1126,28 +1126,8 @@ fn write_response<W: Write>(
         )?;
     }
 
-    let end = RequestEnd {
-        app_status: i32::from(response.status),
-        // PHP reports its own peak through the script; inventing a number here would be worse than
-        // an absent one, which is the same judgement `host::serve` makes.
-        peak_memory_bytes: 0,
-        duration_us: 0,
-        // A bailout or a timeout leaves the executor state suspect, so the client is told not to keep
-        // this connection for the next request. It recycles, and the master forks a replacement.
-        keep_alive: response.outcome.body_is_trustworthy() && !response.had_fatal,
-    };
-    let payload = Json::encode(&end).map_err(|err| std::io::Error::other(format!("END: {err}")))?;
-    stage_message(
-        &mut out,
-        MessageType::End,
-        request_id,
-        &payload,
-        checksum,
-        0,
-    )?;
-
-    // PHP's log lines are telemetry, not part of the answer. Best effort, and after the answer, so a
-    // client that will not read them still gets its response.
+    // PHP's log lines are telemetry, not part of the answer. Staged before `END` so the client
+    // reads them as part of this request rather than as stray frames after it returned.
     if !response.log.is_empty() {
         let record = LogRecord {
             level: "error".to_string(),
@@ -1158,6 +1138,28 @@ fn write_response<W: Write>(
             let _ = stage_message(&mut out, MessageType::Log, 0, &payload, checksum, 0);
         }
     }
+
+    let end = RequestEnd {
+        app_status: i32::from(response.status),
+        // PHP reports its own peak through the script; inventing a number here would be worse than
+        // an absent one, which is the same judgement `host::serve` makes.
+        peak_memory_bytes: 0,
+        duration_us: 0,
+        // A bailout or a timeout leaves the executor state suspect, so the client is told not to keep
+        // this connection for the next request. It recycles, and the master forks a replacement.
+        // A caller that is ending the lane itself (max_requests) also says so here, because a
+        // client that reuses a connection about to close sees a crash.
+        keep_alive: may_keep_alive && response.outcome.body_is_trustworthy() && !response.had_fatal,
+    };
+    let payload = Json::encode(&end).map_err(|err| std::io::Error::other(format!("END: {err}")))?;
+    stage_message(
+        &mut out,
+        MessageType::End,
+        request_id,
+        &payload,
+        checksum,
+        0,
+    )?;
 
     // **One write, one flush.** This is the whole point of the buffer: the client reads frames until
     // `END`, so it cannot be surprised by a message arriving in one piece.
@@ -1213,7 +1215,9 @@ fn read_body<R: Read>(
         return Ok(Ok(Vec::new()));
     }
 
-    let mut body = Vec::with_capacity(declared as usize);
+    // Bounded preallocation: the declared length is peer input, and reserving it before a byte
+    // arrives lets one bad head try to allocate gigabytes. The body grows as frames do arrive.
+    let mut body = Vec::with_capacity(declared.min(64 * 1024) as usize);
     while (body.len() as u64) < declared {
         let Some((header, payload)) = read_frame_with(reader, checksum)? else {
             return Ok(Err(
@@ -1287,11 +1291,7 @@ fn write_message<W: Write>(
 ///
 /// Best effort by design: the connection is already being abandoned, so a failed write changes
 /// nothing except whether the client learns why.
-fn write_error<W: Write>(
-    writer: &mut W,
-    message: &str,
-    _config: &ServeConfig,
-) -> std::io::Result<()> {
+fn write_error<W: Write>(writer: &mut W, message: &str) -> std::io::Result<()> {
     let _ = write_error_frame(writer, 0, message, Checksum::Required);
     Ok(())
 }
@@ -1319,25 +1319,6 @@ fn write_error_frame<W: Write>(
         checksum,
         0,
     )
-}
-
-/// Split a request target into the path PHP sees and the query string it parses.
-///
-/// A target with no `?` has no query string, which is *not* the same claim as an empty one: PHP
-/// distinguishes `?` from nothing at all in `$_SERVER['QUERY_STRING']`.
-fn split_uri(uri: &str) -> (&str, &str) {
-    match uri.split_once('?') {
-        Some((path, query)) => (path, query),
-        None => (uri, ""),
-    }
-}
-
-/// The first value of a header, case-insensitively.
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
 }
 
 /// Reap every child that has already exited, without blocking.
@@ -1434,3 +1415,70 @@ extern "C" {
 /// would reap by blocking — which this function must never do. Pinned by a test that reaps a child
 /// that has exited and does not hang on one that has not.
 const LIBC_WNOHANG: i32 = 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every frame in a `write_response` buffer, in the order it was staged.
+    fn frames(out: &[u8]) -> Vec<(MessageType, Vec<u8>)> {
+        let mut cursor = std::io::Cursor::new(out);
+        let mut seen = Vec::new();
+        while let Some((header, payload)) = read_frame(&mut cursor).unwrap() {
+            seen.push((header.message_type, payload));
+        }
+        seen
+    }
+
+    fn ok_response(log: &str) -> crate::Response {
+        crate::Response {
+            outcome: crate::Outcome::Ok,
+            status: 200,
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+            log: log.to_string(),
+            had_fatal: false,
+        }
+    }
+
+    #[test]
+    fn a_retiring_response_tells_the_client_not_to_keep_the_connection() {
+        let mut out = Vec::new();
+        write_response(&mut out, 1, Ok(ok_response("")), Checksum::Required, false).unwrap();
+        let end = frames(&out)
+            .into_iter()
+            .find(|(message_type, _)| *message_type == MessageType::End)
+            .map(|(_, payload)| Json::decode::<RequestEnd>(&payload).unwrap())
+            .expect("an END frame");
+        assert!(
+            !end.keep_alive,
+            "the last answer of a retiring lane says so in END"
+        );
+    }
+
+    #[test]
+    fn a_response_log_is_staged_before_end() {
+        let mut out = Vec::new();
+        write_response(
+            &mut out,
+            1,
+            Ok(ok_response("warning")),
+            Checksum::Required,
+            true,
+        )
+        .unwrap();
+        let types: Vec<MessageType> = frames(&out).into_iter().map(|(t, _)| t).collect();
+        let log_at = types
+            .iter()
+            .position(|t| *t == MessageType::Log)
+            .expect("a LOG frame");
+        let end_at = types
+            .iter()
+            .position(|t| *t == MessageType::End)
+            .expect("an END frame");
+        assert!(
+            log_at < end_at,
+            "the client reads logs before it returns at END"
+        );
+    }
+}

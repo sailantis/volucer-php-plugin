@@ -2273,6 +2273,48 @@ impl fmt::Display for Response {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Split a request target into the path PHP sees and the query string it parses.
+///
+/// A target with no `?` has no query string, which is *not* the same claim as an empty one: PHP
+/// distinguishes `?` from nothing at all in `$_SERVER['QUERY_STRING']`.
+#[cfg(any(feature = "host", all(unix, feature = "serve")))]
+fn split_uri(uri: &str) -> (&str, &str) {
+    match uri.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (uri, ""),
+    }
+}
+
+/// The first value of a header, case-insensitively.
+#[cfg(any(feature = "host", all(unix, feature = "serve")))]
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// The `$_SERVER` key a request header gets: `Host` -> `HTTP_HOST`, `Content-Type` ->
+/// `CONTENT_TYPE`, `Content-Length` -> `CONTENT_LENGTH`.
+#[cfg(any(feature = "host", all(unix, feature = "serve")))]
+fn server_header_name(name: &str) -> String {
+    if name.eq_ignore_ascii_case("content-type") {
+        return "CONTENT_TYPE".to_string();
+    }
+    if name.eq_ignore_ascii_case("content-length") {
+        return "CONTENT_LENGTH".to_string();
+    }
+    let mut out = String::with_capacity(5 + name.len());
+    out.push_str("HTTP_");
+    for character in name.chars() {
+        out.push(match character {
+            '-' => '_',
+            other => other.to_ascii_uppercase(),
+        });
+    }
+    out
+}
+
 fn outcome_from(code: c_int) -> Outcome {
     match code {
         rc::EXIT => Outcome::Exit,
@@ -2304,6 +2346,22 @@ mod tests {
         assert!(Outcome::Exit.body_is_trustworthy());
         assert!(Outcome::Timeout.body_is_trustworthy());
         assert!(!Outcome::Bailout.body_is_trustworthy());
+    }
+
+    #[cfg(any(feature = "host", all(unix, feature = "serve")))]
+    #[test]
+    fn request_headers_get_php_server_names() {
+        assert_eq!(server_header_name("Host"), "HTTP_HOST");
+        assert_eq!(
+            server_header_name("x-custom-header"),
+            "HTTP_X_CUSTOM_HEADER"
+        );
+        assert_eq!(server_header_name("Content-Type"), "CONTENT_TYPE");
+        assert_eq!(server_header_name("content-length"), "CONTENT_LENGTH");
+        assert_eq!(split_uri("/a?b=1"), ("/a", "b=1"));
+        assert_eq!(split_uri("/a"), ("/a", ""));
+        let headers = vec![("Host".to_string(), "example.test".to_string())];
+        assert_eq!(header_value(&headers, "host"), Some("example.test"));
     }
 
     #[test]

@@ -143,6 +143,30 @@ fn an_empty_request_body_is_answered_without_waiting_for_a_frame() {
 }
 
 #[test]
+fn an_empty_streamed_request_body_still_sends_a_last_frame() {
+    let (client, runtime) = connected_runtime(|mut runtime| {
+        runtime.accept(&ack()).unwrap();
+        let Some(Inbound::Request(head)) = runtime.read_instruction().unwrap() else {
+            panic!("expected a request");
+        };
+        assert_eq!(head.body_len, None);
+        // Without the empty LAST frame this read would hang rather than fail.
+        assert!(runtime.read_body(head.body_len).unwrap().is_empty());
+        runtime
+            .respond(204, Vec::new(), b"", &RequestEnd::default())
+            .unwrap();
+    });
+
+    let mut channel = LanguageChannel::new(client.try_clone().unwrap(), client);
+    channel.handshake(&hello()).unwrap();
+    let answer = channel
+        .request(&request_head("/streamed-empty", None), b"")
+        .unwrap();
+    assert_eq!(answer.head.status, 204);
+    runtime.join().unwrap();
+}
+
+#[test]
 fn a_body_larger_than_one_frame_is_reassembled() {
     let body = vec![b'z'; volucer_language_protocol::MAX_BODY_CHUNK + 37];
 
@@ -240,6 +264,41 @@ fn the_handshake_settles_the_checksum_policy_on_both_ends() {
 
     let answer = channel
         .request(&request_head("/unchecked", Some(0)), b"")
+        .unwrap();
+    assert_eq!(answer.body, b"ok");
+    runtime.join().unwrap();
+}
+
+#[test]
+fn a_runtime_that_declines_the_checksum_offer_keeps_verification_on() {
+    let (client, runtime) = connected_runtime(|mut runtime| {
+        // `ack()` has `no_checksum: false`, so the runtime must decline the client's offer.
+        let hello = runtime.accept(&ack()).unwrap();
+        assert!(hello.no_checksum);
+        assert_eq!(
+            runtime.checksum(),
+            volucer_language_protocol::Checksum::Required
+        );
+        let Some(Inbound::Request(head)) = runtime.read_instruction().unwrap() else {
+            panic!("expected a request");
+        };
+        runtime.read_body(head.body_len).unwrap();
+        runtime
+            .respond(200, Vec::new(), b"ok", &RequestEnd::default())
+            .unwrap();
+    });
+
+    let mut channel = LanguageChannel::new(client.try_clone().unwrap(), client);
+    let mut offer = hello();
+    offer.no_checksum = true;
+    channel.handshake(&offer).unwrap();
+    assert_eq!(
+        channel.checksum(),
+        volucer_language_protocol::Checksum::Required
+    );
+
+    let answer = channel
+        .request(&request_head("/checked", Some(0)), b"")
         .unwrap();
     assert_eq!(answer.body, b"ok");
     runtime.join().unwrap();

@@ -991,12 +991,7 @@ unsafe fn fill(out: *mut VmResponse, response: Response) {
     let headers_ptr = owned.headers.as_ptr().cast_mut();
     let header_count = owned.header_count();
 
-    let outcome = match response.outcome {
-        Outcome::Ok => rc::OUTCOME_OK,
-        Outcome::Exit => rc::OUTCOME_EXIT,
-        Outcome::Bailout => rc::OUTCOME_BAILOUT,
-        Outcome::Timeout => rc::OUTCOME_TIMEOUT,
-    };
+    let outcome = outcome_code(response.outcome);
 
     // SAFETY: `out` is valid and zeroed.
     unsafe {

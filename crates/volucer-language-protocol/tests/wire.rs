@@ -357,7 +357,7 @@ fn a_control_instruction_survives_the_wire() {
 }
 
 #[test]
-fn a_log_frame_between_body_frames_is_skipped_by_a_buffered_request() {
+fn a_log_frame_between_body_frames_is_collected_by_a_buffered_request() {
     let log = LogRecord {
         level: 3,
         message: "processing".into(),
@@ -392,4 +392,10 @@ fn a_log_frame_between_body_frames_is_skipped_by_a_buffered_request() {
 
     let answer = channel.request(&request_head(), b"body").unwrap();
     assert_eq!(answer.body, b"abc");
+    assert_eq!(
+        answer.logs.len(),
+        1,
+        "the log frame must be kept with the response"
+    );
+    assert_eq!(answer.logs[0].message, "processing");
 }

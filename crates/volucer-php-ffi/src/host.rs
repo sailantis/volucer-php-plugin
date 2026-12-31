@@ -28,8 +28,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
-use crate::{Engine, Request, Response};
-use volucer_language_protocol::{HelloAck, Inbound, RequestEnd, RuntimeChannel};
+use crate::{header_value, server_header_name, split_uri, Engine, Request, Response};
+use volucer_language_protocol::{HelloAck, Inbound, ProtocolError, RequestEnd, RuntimeChannel};
 
 /// How one connection behaves.
 #[derive(Debug, Clone, Default)]
@@ -95,8 +95,12 @@ pub fn serve<R: Read, W: Write>(
 ) -> std::io::Result<()> {
     let mut channel = RuntimeChannel::new(reader, writer);
     // The handshake is the one failure that cannot be reported per request: there is no request yet,
-    // and a client that cannot agree on the protocol must not be offered a request loop.
+    // and a client that cannot agree on the protocol must not be offered a request loop. A peer that
+    // closes before saying anything (a readiness probe, or a client that gave up) is a clean close.
     if let Err(err) = channel.accept(&hello_ack(&["per_request"])) {
+        if matches!(err, ProtocolError::Closed(_)) {
+            return Ok(());
+        }
         return Err(std::io::Error::other(format!("handshake: {err}")));
     }
 
@@ -154,6 +158,14 @@ pub fn serve<R: Read, W: Write>(
 
                 let (uri, query) = split_uri(&head.uri);
                 let cookie = header_value(&head.headers, "cookie");
+                // `$_SERVER` names are `HTTP_*` (PHP's convention), while `head.headers` carries the
+                // raw header names. Built once so the borrowed entries outlive the request call.
+                let header_names: Vec<String> = head
+                    .headers
+                    .iter()
+                    .map(|(name, _)| server_header_name(name))
+                    .collect();
+                let server = server_entries(&head, &header_names);
 
                 let started = std::time::Instant::now();
                 let response = thread.execute(
@@ -167,7 +179,7 @@ pub fn serve<R: Read, W: Write>(
                         content_type: header_value(&head.headers, "content-type"),
                         cookie,
                         body: &body,
-                        server: server_entries(&head),
+                        server,
                         timeout: config.timeout,
                     },
                 );
@@ -186,6 +198,12 @@ pub fn serve<R: Read, W: Write>(
 
                 let end = request_end(&response, started.elapsed().as_micros() as u64);
                 let keep_alive = end.keep_alive;
+                // PHP's log lines for this request are telemetry, not part of the answer, but losing
+                // them loses the only diagnostic a client has for a 500 that looks like a 200. Sent
+                // before the answer so the client reads them as part of this request, before `END`.
+                if !response.log.is_empty() {
+                    let _ = channel.log(&response.log);
+                }
                 if let Err(err) = channel.respond(
                     response.status,
                     response.headers.clone(),
@@ -193,13 +211,6 @@ pub fn serve<R: Read, W: Write>(
                     &end,
                 ) {
                     return Err(std::io::Error::other(format!("write: {err}")));
-                }
-                // PHP's log lines for this request are telemetry, not part of the answer, but losing
-                // them loses the only diagnostic a client has for a 500 that looks like a 200.
-                if !response.log.is_empty() {
-                    // Best effort: a client that will not read log frames must still get its answer,
-                    // and the answer has already been written.
-                    let _ = channel.log(&response.log);
                 }
                 if !keep_alive {
                     return Ok(());
@@ -228,32 +239,17 @@ fn request_end(response: &Response, duration_us: u64) -> RequestEnd {
     }
 }
 
-/// Split a request target into the path PHP sees and the query string it parses.
-///
-/// A target with no `?` has no query string, which is *not* the same claim as an empty one: PHP
-/// distinguishes `?` from nothing at all in `$_SERVER['QUERY_STRING']`.
-fn split_uri(uri: &str) -> (&str, &str) {
-    match uri.split_once('?') {
-        Some((path, query)) => (path, query),
-        None => (uri, ""),
-    }
-}
-
-/// The first value of a header, case-insensitively.
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-}
-
 /// The `$_SERVER` entries a request implies, plus whatever the client sent.
 ///
-/// The client's own headers go in as well, which is what makes an application read the same
-/// variables through the host as through the module. Only the ones PHP builds from the request line
-/// and the connection are added here, because those are the host's to know.
-fn server_entries(head: &volucer_language_protocol::RequestHead) -> Vec<(&str, &str)> {
-    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(head.headers.len() + 4);
+/// The client's own headers go in under PHP's `HTTP_*` names (and `CONTENT_TYPE` /
+/// `CONTENT_LENGTH`), which is what makes an application read the same variables through the host
+/// as through the module. Only the ones PHP builds from the request line and the connection are
+/// added here, because those are the host's to know.
+fn server_entries<'a>(
+    head: &'a volucer_language_protocol::RequestHead,
+    header_names: &'a [String],
+) -> Vec<(&'a str, &'a str)> {
+    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(head.headers.len() + 5);
     entries.push(("REQUEST_METHOD", head.method.as_str()));
     entries.push(("REQUEST_URI", head.uri.as_str()));
     entries.push(("SERVER_PROTOCOL", "HTTP/1.1"));
@@ -266,7 +262,8 @@ fn server_entries(head: &volucer_language_protocol::RequestHead) -> Vec<(&str, &
     entries.extend(
         head.headers
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
+            .zip(header_names)
+            .map(|((_, value), name)| (name.as_str(), value.as_str())),
     );
     entries
 }
@@ -287,14 +284,9 @@ fn server_entries(head: &volucer_language_protocol::RequestHead) -> Vec<(&str, &
 pub fn listen(address: &str, config: &Config) -> std::io::Result<()> {
     let listener = TcpListener::bind(address)?;
     let local = listener.local_addr()?;
-    println!("volucer-php-host listening on {local}");
-    println!("php {}", Engine::version());
-    // A supervisor waits for this line rather than for the port: the process can be up with the
-    // engine still refusing to start.
-    println!("ready");
-    use std::io::Write as _;
-    std::io::stdout().flush()?;
-
+    // Start the engine BEFORE announcing readiness: a supervisor waits for `ready` rather than for
+    // the port, and a line printed before a failing engine start would announce a worker that
+    // cannot serve a single request.
     let engine = Engine::start().map_err(|err| std::io::Error::other(err.to_string()))?;
     // Attached once, for the process's life, and used by every connection. PHP's own contract is
     // that a thread registers once and serves many requests; re-attaching per connection would be
@@ -302,10 +294,32 @@ pub fn listen(address: &str, config: &Config) -> std::io::Result<()> {
     let thread = engine
         .attach()
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+    println!("volucer-php-host listening on {local}");
+    println!("php {}", Engine::version());
+    println!("ready");
+    use std::io::Write as _;
+    std::io::stdout().flush()?;
 
     for stream in listener.incoming() {
-        let stream = stream?;
-        serve_stream(&stream, &thread, config)?;
+        let stream = match stream {
+            Ok(stream) => stream,
+            // A signal during accept is not a failure, and neither is a connection the peer
+            // dropped before we looked at it.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        // One connection's failure must not take the host down: the supervisor dials a fresh
+        // connection for the next request, and a probe that hung up is an ordinary event.
+        if let Err(err) = serve_stream(&stream, &thread, config) {
+            eprintln!("volucer-php-host: connection ended: {err}");
+        }
     }
     drop(thread);
     engine.stop();

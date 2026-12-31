@@ -25,8 +25,9 @@
 //! php8ts.dll                             the shared engine
 //! ```
 //!
-//! **`windows-devel-only`** — a devel pack unpacked on its own, which has headers and `lib/` but no
-//! `php8embed.lib` and no engine. It cannot link, and saying so is more useful than a linker error.
+//! **`windows-devel-only`** — a devel pack unpacked on its own has headers and `lib/` but no
+//! `php8embed.lib`, so `inspect` refuses it with `SdkError::NoEmbedLibrary` rather than with a
+//! linker error.
 //!
 //! # Why every check is a check
 //!
@@ -57,8 +58,6 @@ pub enum Layout {
     /// windows.php.net release zip merged with its devel pack: `include/`, `php8embed.lib`,
     /// `dev/php8ts.lib` and `php8ts.dll`.
     WindowsDevel,
-    /// A devel pack alone: headers and static libs, but no embed library or engine.
-    WindowsDevelOnly,
 }
 
 /// How the engine is linked.
