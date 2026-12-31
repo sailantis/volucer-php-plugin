@@ -1388,6 +1388,25 @@ impl WorkerPair {
     }
 }
 
+/// The WebSocket event an embedded worker request reports.
+///
+/// The kind values match the `VM_WS_*` constants in the module header; zero means no event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebSocketEvent {
+    /// The connection's registry id.
+    pub connection: u64,
+    /// [`Self::OPEN`], [`Self::MESSAGE`], [`Self::CLOSE`], or zero for no event.
+    pub kind: u8,
+    /// Whether a `message` arrived as a binary frame.
+    pub binary: bool,
+}
+
+impl WebSocketEvent {
+    pub const OPEN: u8 = 1;
+    pub const MESSAGE: u8 = 2;
+    pub const CLOSE: u8 = 3;
+}
+
 /// One HTTP request handed to a resident worker lane.
 ///
 /// Mirrors `vphp_worker_request` in the shim, field for field — including the two `WorkerPair`
@@ -1417,6 +1436,8 @@ pub struct WorkerRequest {
     server: Vec<(String, String)>,
     /// The request headers, separately from `server`.
     headers: Vec<(String, String)>,
+    /// The WebSocket event this request reports, if any.
+    websocket: Option<WebSocketEvent>,
 }
 
 impl WorkerRequest {
@@ -1454,6 +1475,7 @@ pub struct WorkerRequestBuilder {
     body: Vec<u8>,
     server: Vec<(String, String)>,
     headers: Vec<(String, String)>,
+    websocket: Option<WebSocketEvent>,
 }
 
 impl WorkerRequestBuilder {
@@ -1535,6 +1557,13 @@ impl WorkerRequestBuilder {
         self
     }
 
+    /// The WebSocket event this request reports.
+    #[must_use]
+    pub fn websocket(mut self, event: WebSocketEvent) -> Self {
+        self.websocket = Some(event);
+        self
+    }
+
     /// Build the request.
     #[must_use]
     pub fn build(self) -> WorkerRequest {
@@ -1566,6 +1595,7 @@ impl WorkerRequestBuilder {
             body: self.body,
             server: self.server,
             headers: self.headers,
+            websocket: self.websocket,
         }
     }
 }
@@ -1656,6 +1686,9 @@ pub struct BorrowedWorkerRequest {
     pub server_count: usize,
     pub headers: *const WorkerPair,
     pub header_count: usize,
+    pub ws_connection: u64,
+    pub ws_kind: std::ffi::c_int,
+    pub ws_binary: std::ffi::c_int,
 }
 
 /// The callbacks a host publishes for one worker lane.
@@ -1720,6 +1753,7 @@ struct OwnedRequest {
     header_strings: Vec<(std::ffi::CString, std::ffi::CString)>,
     server: Vec<WorkerPair>,
     headers: Vec<WorkerPair>,
+    websocket: Option<WebSocketEvent>,
 }
 
 impl OwnedRequest {
@@ -1792,11 +1826,13 @@ impl OwnedRequest {
             header_strings,
             server,
             headers,
+            websocket: request.websocket,
         })
     }
 
     /// The borrowed view the module reads.
     fn view(&self) -> BorrowedWorkerRequest {
+        let websocket = self.websocket.unwrap_or_default();
         BorrowedWorkerRequest {
             method: self.method.as_ptr(),
             method_len: self.method.as_bytes().len(),
@@ -1826,6 +1862,9 @@ impl OwnedRequest {
             server_count: self.server.len(),
             headers: self.headers.as_ptr(),
             header_count: self.headers.len(),
+            ws_connection: websocket.connection,
+            ws_kind: std::ffi::c_int::from(websocket.kind),
+            ws_binary: std::ffi::c_int::from(websocket.binary),
         }
     }
 }

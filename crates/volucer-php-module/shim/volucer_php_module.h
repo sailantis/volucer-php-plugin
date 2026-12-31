@@ -110,7 +110,22 @@ enum {
     /* `vm_execute_deferred` and `vm_request_finish` are exported: a per-request
      * answer can be delivered while the PHP request is still open, and torn down
      * afterwards (what fastcgi_finish_request() gives php-fpm). */
-    VM_CAP_DEFERRED_FINISH = 2
+    VM_CAP_DEFERRED_FINISH = 2,
+    /* This module's vm_worker_request has the trailing WebSocket fields below and
+     * its envelope exposes them. A host writes those fields only to a module that
+     * advertises this bit; an older module's struct is shorter, and writing past
+     * it would overrun the module's storage. An older host writes only the fields
+     * it knows, leaving the trailing ones zero (VM_WS_NONE), because the module
+     * zeroes the struct before take_request. */
+    VM_CAP_WEBSOCKET_EVENT = 4
+};
+
+/* Values for vm_worker_request.ws_kind. Zero means an ordinary request. */
+enum {
+    VM_WS_NONE = 0,
+    VM_WS_OPEN = 1,
+    VM_WS_MESSAGE = 2,
+    VM_WS_CLOSE = 3
 };
 
 /* How one request ended, reported in vm_response.outcome.
@@ -436,6 +451,13 @@ typedef struct {
      * HTTP_* entries is a lossy round trip. May be NULL when header_count is 0. */
     const vm_pair *headers;
     size_t header_count;
+    /* The WebSocket event this request reports, present when the module
+     * advertises VM_CAP_WEBSOCKET_EVENT. ws_connection is the registry id,
+     * ws_kind one of the VM_WS_* values, ws_binary whether a message arrived
+     * as a binary frame. Zeroed (ws_kind == VM_WS_NONE) on ordinary requests. */
+    unsigned long long ws_connection;
+    int ws_kind;
+    int ws_binary;
 } vm_worker_request;
 
 /* The answer to one vm_worker_request.

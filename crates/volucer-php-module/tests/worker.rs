@@ -18,7 +18,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use volucer_php_ffi::{run_worker, Engine, Outcome, WorkerOps, WorkerRequest, WorkerResponse};
+use volucer_php_ffi::{
+    run_worker, Engine, Outcome, WebSocketEvent, WorkerOps, WorkerRequest, WorkerResponse,
+};
 
 /// Why this test cannot run here, if it cannot.
 fn skip_reason() -> Option<String> {
@@ -70,14 +72,25 @@ struct Host {
     replies: Mutex<Vec<Reply>>,
     /// How many requests were taken, for the boot-once assertion.
     taken: AtomicUsize,
+    /// The WebSocket event every request reports, if the test set one.
+    websocket: Option<WebSocketEvent>,
 }
 
 impl Host {
     fn new(paths: &[&str]) -> Arc<Self> {
+        Self::with_websocket(paths, None)
+    }
+
+    fn new_with_event(paths: &[&str], event: WebSocketEvent) -> Arc<Self> {
+        Self::with_websocket(paths, Some(event))
+    }
+
+    fn with_websocket(paths: &[&str], websocket: Option<WebSocketEvent>) -> Arc<Self> {
         Arc::new(Self {
             pending: Mutex::new(paths.iter().map(|path| (*path).to_string()).collect()),
             replies: Mutex::new(Vec::new()),
             taken: AtomicUsize::new(0),
+            websocket,
         })
     }
 
@@ -100,17 +113,18 @@ impl WorkerOps for Host {
             pending.remove(0)
         };
         self.taken.fetch_add(1, Ordering::Relaxed);
-        Some(
-            WorkerRequest::builder()
-                .method("GET")
-                .uri(&path)
-                .server("REQUEST_METHOD", "GET")
-                .server("REQUEST_URI", &path)
-                .server("HTTP_HOST", "example.test")
-                .server("SERVER_PROTOCOL", "HTTP/1.1")
-                .header("host", "example.test")
-                .build(),
-        )
+        let mut builder = WorkerRequest::builder()
+            .method("GET")
+            .uri(&path)
+            .server("REQUEST_METHOD", "GET")
+            .server("REQUEST_URI", &path)
+            .server("HTTP_HOST", "example.test")
+            .server("SERVER_PROTOCOL", "HTTP/1.1")
+            .header("host", "example.test");
+        if let Some(event) = self.websocket {
+            builder = builder.websocket(event);
+        }
+        Some(builder.build())
     }
 
     fn send_response(&self, response: &WorkerResponse) {
@@ -234,6 +248,7 @@ while (($request = \Volucer\Worker\take_request()) !== null) {
         'body=' . $request->body(),
         'host=' . ($request->headers()['host'] ?? 'none'),
         'server_uri=' . ($request->serverVars()['REQUEST_URI'] ?? 'none'),
+        'websocket=' . json_encode($request->websocket()),
     ];
     \Volucer\Worker\send_response(200, [], implode('|', $lines));
 }
@@ -251,6 +266,43 @@ while (($request = \Volucer\Worker\take_request()) !== null) {
     assert!(body.contains("cookie=none"), "{body}");
     assert!(body.contains("host=example.test"), "{body}");
     assert!(body.contains("server_uri=/a/b?x=1&y=2"), "{body}");
+    assert!(body.contains("websocket=null"), "{body}");
+}
+
+#[test]
+fn the_envelope_carries_the_websocket_event() {
+    require_engine!("the_envelope_carries_the_websocket_event");
+    let dir = scratch("envelope-websocket");
+    let script = write_script(
+        &dir,
+        "worker.php",
+        r#"<?php
+while (($request = \Volucer\Worker\take_request()) !== null) {
+    $event = $request->websocket();
+    if ($event === null) {
+        $answer = 'none';
+    } else {
+        $answer = $event['event'] . '|' . $event['connection'] . '|' . ($event['binary'] ? 'true' : 'false');
+    }
+    \Volucer\Worker\send_response(200, [], $answer);
+}
+"#,
+    );
+
+    let engine = engine().expect("the engine runs");
+    let thread = engine.attach().expect("this thread attaches");
+    let event = WebSocketEvent {
+        connection: (1u64 << 32) + 7,
+        kind: WebSocketEvent::MESSAGE,
+        binary: true,
+    };
+    let host = Host::new_with_event(&["/ws"], event);
+    let outcome = run_worker(&script, host.as_ref()).expect("the lane runs");
+    drop(thread);
+    assert_eq!(outcome, Outcome::Ok);
+    let replies = host.replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].body, "message|4294967303|true");
 }
 
 #[test]

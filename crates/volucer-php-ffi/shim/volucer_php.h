@@ -267,6 +267,9 @@ typedef struct {
     size_t server_count;
     const vphp_pair *headers;
     size_t header_count;
+    unsigned long long ws_connection;
+    int ws_kind;
+    int ws_binary;
 } vphp_worker_request;
 
 /* One response a worker lane produced. `headers` is an array of pairs, in the

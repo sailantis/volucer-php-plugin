@@ -3316,6 +3316,26 @@ static PHP_METHOD(Volucer_Worker_Envelope, body) {
                    g_worker_request.body_len);
 }
 
+/* The structured WebSocket event this request reports, or null for an ordinary
+ * request: ['event' => 'open'|'message'|'close', 'connection' => int, 'binary' => bool]. */
+static PHP_METHOD(Volucer_Worker_Envelope, websocket) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!envelope_is_current(getThis()) || g_worker_request.ws_kind == 0) {
+        RETURN_NULL();
+    }
+    const char *event = NULL;
+    switch (g_worker_request.ws_kind) {
+        case 1: event = "open"; break;
+        case 2: event = "message"; break;
+        case 3: event = "close"; break;
+        default: RETURN_NULL();
+    }
+    array_init(return_value);
+    add_assoc_string(return_value, "event", event);
+    add_assoc_long(return_value, "connection", (zend_long)g_worker_request.ws_connection);
+    add_assoc_bool(return_value, "binary", g_worker_request.ws_binary != 0);
+}
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_volucer_envelope_noargs, 0, 0, 0)
 ZEND_END_ARG_INFO()
 
@@ -3329,6 +3349,7 @@ static const zend_function_entry vphp_envelope_methods[] = {
     PHP_ME(Volucer_Worker_Envelope, contentType,  arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_ME(Volucer_Worker_Envelope, cookieHeader, arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_ME(Volucer_Worker_Envelope, body,         arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
+    PHP_ME(Volucer_Worker_Envelope, websocket,    arginfo_volucer_envelope_noargs, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 

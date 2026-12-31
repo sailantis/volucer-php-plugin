@@ -53,6 +53,8 @@ pub mod cap {
     /// `vm_execute_deferred` and `vm_request_finish` are exported: an answer can be handed back
     /// while the interpreter's request is still open, and torn down afterwards.
     pub const DEFERRED_FINISH: u32 = 2;
+    /// `vm_worker_request` has the trailing WebSocket fields and the envelope exposes them.
+    pub const WEBSOCKET_EVENT: u32 = 4;
 }
 
 /// The `VM_OK`/`VM_ERR_*` and `VM_OUTCOME_*` values.
@@ -662,7 +664,7 @@ pub extern "C" fn vm_last_error() -> *const c_char {
 pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     let mut bits = cap::DEFERRED_FINISH;
     if worker_supported() {
-        bits |= cap::WORKER;
+        bits |= cap::WORKER | cap::WEBSOCKET_EVENT;
     }
     bits
 }
