@@ -2134,12 +2134,10 @@ unsafe extern "C" fn worker_trampoline_open(
             })
             .collect()
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         context.ops.open_response(status, &pairs)
-    })) {
-        Ok(rc) => rc,
-        Err(_) => -1,
-    }
+    }))
+    .unwrap_or(-1)
 }
 
 unsafe extern "C" fn worker_trampoline_write(
@@ -2158,12 +2156,10 @@ unsafe extern "C" fn worker_trampoline_write(
     } else {
         unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         context.ops.write_response_chunk(chunk)
-    })) {
-        Ok(rc) => rc,
-        Err(_) => -1,
-    }
+    }))
+    .unwrap_or(-1)
 }
 
 unsafe extern "C" fn worker_trampoline_end(complete: c_int, context: *mut c_void) {
