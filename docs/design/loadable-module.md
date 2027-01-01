@@ -130,7 +130,7 @@ makes the conformance test a statement about one release:
 
 ```toml
 [dev-dependencies]
-volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.10.0" }
+volucer-module = { git = "https://github.com/sailantis/volucer", tag = "v0.11.0-rc.1" }
 ```
 
 The split is deliberate and it is what keeps each CI self-contained: Volucer tests the loader against a
