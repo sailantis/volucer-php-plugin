@@ -8,7 +8,7 @@ A tag `v*` on this repository runs `.github/workflows/release.yml`, which builds
 packages and attaches them to a GitHub Release. Until the OBS `volucer-php-plugin` package has a PHP
 SDK to build against (OBS build VMs have no network), this is the distribution channel.
 
-- The plugin is versioned independently of Volucer: the tag is the plugin version (`v0.2.0-rc.1`)
+- The plugin is versioned independently of Volucer: the tag is the plugin version (`v0.2.0-rc.2`)
   and a preflight step refuses a tag that does not match the workspace `version` in `Cargo.toml`.
   The Volucer release the plugin is built against is pinned separately by the `volucer-module` and
   `volucer-worker` `tag =` lines (currently `v0.11.0-rc.1`).

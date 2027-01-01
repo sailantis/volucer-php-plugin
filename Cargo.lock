@@ -280,7 +280,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "volucer-language-protocol"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "crc32c",
  "serde",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-php-ffi"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "cc",
  "serde",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-php-module"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "cc",
  "libloading",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-php-sdk"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "thiserror",
  "windows-sys",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-plugin"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "volucer-module",
 ]
